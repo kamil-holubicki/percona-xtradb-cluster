@@ -219,6 +219,26 @@ static inline bool wsrep_run_commit_hook(THD *thd, bool all) {
 }
 
 /*
+  Return true if the write set of the transaction has got its place in Galera
+  ordering, so the transactions which follow it in the async monitor may be
+  ordered now.
+
+  If the transaction failed and it is not going to be replayed, it has to
+  keep its place in the async monitor. Either it is going to be retried by
+  the replica worker and ordered then, or the worker gives up and nothing
+  that follows can be ordered.
+
+  @param ret  the result of wsrep-lib before_prepare() / before_commit()
+*/
+static inline bool wsrep_ordered_or_must_replay(THD *thd, int ret) {
+  if (ret == 0) return true;
+  mysql_mutex_lock(&thd->LOCK_wsrep_thd);
+  const bool must_replay = wsrep_must_replay(thd);
+  mysql_mutex_unlock(&thd->LOCK_wsrep_thd);
+  return must_replay;
+}
+
+/*
   Called before the transaction is prepared.
 
   Return zero on succes, non-zero on failure.
@@ -254,7 +274,11 @@ static inline int wsrep_before_prepare(THD *thd, bool all) {
     assert(!debug_sync_set_action(thd, STRING_WITH_LEN(act)));
   });
 
-  thd_enter_async_monitor(thd);
+  const Wsrep_async_monitor_status async_monitor_status =
+      thd_enter_async_monitor(thd);
+  if (async_monitor_status == Wsrep_async_monitor_status::ABORTED) {
+    DBUG_RETURN(1);
+  }
 
   if ((ret = thd->wsrep_cs().before_prepare()) == 0) {
     assert(!thd->wsrep_trx().ws_meta().gtid().is_undefined());
@@ -274,7 +298,10 @@ static inline int wsrep_before_prepare(THD *thd, bool all) {
       THD_STAGE_INFO(thd, stage_wsrep_write_set_replicated);
     }
   }
-  thd_leave_async_monitor(thd);
+  if (async_monitor_status == Wsrep_async_monitor_status::ENTERED &&
+      wsrep_ordered_or_must_replay(thd, ret)) {
+    thd_leave_async_monitor(thd);
+  }
   DBUG_RETURN(ret);
 }
 
@@ -307,7 +334,8 @@ static inline int wsrep_before_commit(THD *thd, bool all) {
   WSREP_DEBUG("wsrep_before_commit: %d, %lld", wsrep_is_real(thd, all),
               (long long)wsrep_thd_trx_seqno(thd));
   int ret = 0;
-  bool async_monitor_entered = false;
+  Wsrep_async_monitor_status async_monitor_status =
+      Wsrep_async_monitor_status::BYPASSED;
 
   if (!thd->wsrep_cs().transaction().ordered()) {
     /*
@@ -317,8 +345,10 @@ static inline int wsrep_before_commit(THD *thd, bool all) {
      wsrep_cs().before_commit().
      Enter the async monitor
     */
-    thd_enter_async_monitor(thd);
-    async_monitor_entered = true;
+    async_monitor_status = thd_enter_async_monitor(thd);
+    if (async_monitor_status == Wsrep_async_monitor_status::ABORTED) {
+      DBUG_RETURN(1);
+    }
   }
   assert(wsrep_run_commit_hook(thd, all));
   if ((ret = thd->wsrep_cs().before_commit()) == 0) {
@@ -334,7 +364,8 @@ static inline int wsrep_before_commit(THD *thd, bool all) {
                    thd->wsrep_trx().ws_meta().gtid());
   }
 
-  if (async_monitor_entered) {
+  if (async_monitor_status == Wsrep_async_monitor_status::ENTERED &&
+      wsrep_ordered_or_must_replay(thd, ret)) {
     thd_leave_async_monitor(thd);
   }
 
@@ -581,8 +612,16 @@ static inline void wsrep_commit_empty(THD *thd, bool all) {
     async monitor there.`
     */
     if (thd->owned_gtid.sidno == 0) {
-      thd_enter_async_monitor(thd);
-      thd_leave_async_monitor(thd);
+      switch (thd_enter_async_monitor(thd)) {
+        case Wsrep_async_monitor_status::ENTERED:
+          thd_leave_async_monitor(thd);
+          break;
+        case Wsrep_async_monitor_status::ABORTED:
+          ret = 1;
+          break;
+        case Wsrep_async_monitor_status::BYPASSED:
+          break;
+      }
     }
     /* The committing transaction was empty but it held some locks and
        got BF aborted. As there were no certified changes in the

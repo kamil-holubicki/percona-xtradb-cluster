@@ -441,7 +441,18 @@ extern PSI_thread_key key_THREAD_wsrep_post_rollbacker;
 extern PSI_file_key key_file_wsrep_gra_log;
 #endif /* HAVE_PSI_INTERFACE */
 
-void thd_enter_async_monitor(THD *thd);
+enum class Wsrep_async_monitor_status {
+  /* The thread entered the monitor. Once its transaction is ordered in Galera
+  it has to call thd_leave_async_monitor(). */
+  ENTERED,
+  /* The thread goes on without entering the monitor.
+  thd_leave_async_monitor() must not be called. */
+  BYPASSED,
+  /* The thread is not allowed to order its transaction in Galera, the error
+  is set. thd_leave_async_monitor() must not be called. */
+  ABORTED
+};
+[[nodiscard]] Wsrep_async_monitor_status thd_enter_async_monitor(THD *thd);
 void thd_leave_async_monitor(THD *thd);
 
 class Alter_info;

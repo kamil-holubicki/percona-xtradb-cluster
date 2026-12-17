@@ -78,6 +78,7 @@
 #include "thr_mutex.h"
 
 #ifdef WITH_WSREP
+#include "sql/wsrep_async_monitor.h"
 #include "wsrep_trans_observer.h"
 #endif /* WITH_WSREP */
 
@@ -1180,6 +1181,17 @@ void Slave_worker::slave_worker_ends_group(Log_event *ev, int error) {
     }
     m_flag_positions_committed = false;  // set to false for the next group
 
+#ifdef WITH_WSREP
+    /*
+      The group is done. If it still occupies the async monitor (e.g. its
+      failure to get ordered in Galera was ignored), make room for the groups
+      which follow.
+    */
+    if (Wsrep_async_monitor *monitor = get_wsrep_async_monitor()) {
+      monitor->release(ptr_g->sequence_number);
+    }
+#endif /* WITH_WSREP */
+
     ptr_g->group_master_log_pos = get_group_master_log_pos();
     ptr_g->group_relay_log_pos = group_relay_log_pos;
     ptr_g->done.store(1);
@@ -1197,6 +1209,16 @@ void Slave_worker::slave_worker_ends_group(Log_event *ev, int error) {
 
       // Fatal error happens, it notifies the following transaction to rollback
       Commit_order_manager::wait_and_finish(info_thd, true);
+
+#ifdef WITH_WSREP
+      /*
+        The group is given up, so nothing that follows it can be ordered in
+        Galera. Wake up the workers waiting for their turn.
+      */
+      if (Wsrep_async_monitor *monitor = get_wsrep_async_monitor()) {
+        monitor->cancel();
+      }
+#endif /* WITH_WSREP */
 
       // Killing Coordinator to indicate eventual consistency error
       mysql_mutex_lock(&c_rli->info_thd->LOCK_thd_data);
