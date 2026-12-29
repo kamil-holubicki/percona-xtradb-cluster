@@ -2993,9 +2993,9 @@ void thd_enter_async_monitor(THD *thd) {
       return;
     }
     Slave_worker *sw = dynamic_cast<Slave_worker *>(thd->rli_slave);
-    // It should never happen. If this is SYSTEM_THREAD_SLAVE_WORKER, but it
-    // is not wsrep applier, it has to be Slave_worker.
-    assert(sw != nullptr);
+    // The threads of the change stream applier are
+    // SYSTEM_THREAD_SLAVE_WORKER as well, but their Relay_log_info is not a
+    // Slave_worker. They do not take part in the async monitor.
     if (sw) {
       Wsrep_async_monitor *wsrep_async_monitor{sw->get_wsrep_async_monitor()};
       if (wsrep_async_monitor) {
@@ -3014,9 +3014,9 @@ void thd_leave_async_monitor(THD *thd) {
 
   if (thd->system_thread == SYSTEM_THREAD_SLAVE_WORKER) {
     Slave_worker *sw = dynamic_cast<Slave_worker *>(thd->rli_slave);
-    // It should never happen. If this is SYSTEM_THREAD_SLAVE_WORKER, but it
-    // is not wsrep applier, it has to be Slave_worker.
-    assert(sw != nullptr);
+    // The threads of the change stream applier are
+    // SYSTEM_THREAD_SLAVE_WORKER as well, but their Relay_log_info is not a
+    // Slave_worker. They do not take part in the async monitor.
     if (sw) {
       Wsrep_async_monitor *wsrep_async_monitor{sw->get_wsrep_async_monitor()};
       if (wsrep_async_monitor) {

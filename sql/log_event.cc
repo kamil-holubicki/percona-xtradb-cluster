@@ -11442,9 +11442,9 @@ static enum_tbl_map_status check_table_map(Relay_log_info const *rli,
       !thd_is_wsrep_applier && res == FILTERED_OUT) {
     Slave_worker *sw =
         dynamic_cast<Slave_worker *>(const_cast<Relay_log_info *>(rli));
-    // It should never happen. If this is SYSTEM_THREAD_SLAVE_WORKER, but it
-    // is not wsrep applier, it has to be Slave_worker.
-    assert(sw != nullptr);
+    // The threads of the change stream applier are
+    // SYSTEM_THREAD_SLAVE_WORKER as well, but their Relay_log_info is not a
+    // Slave_worker. They do not take part in the async monitor.
     if (sw) {
       Wsrep_async_monitor *wsrep_async_monitor{sw->get_wsrep_async_monitor()};
       if (wsrep_async_monitor) {
