@@ -28,9 +28,16 @@ ENDIF()
 
 INCLUDE_DIRECTORIES(SYSTEM ${GMOCK_INCLUDE_DIRS})
 
+IF(WITH_WSREP)
+  # In a wsrep build sql_class.h includes wsrep_mysqld.h, which pulls in the
+  # data dictionary tablespace headers and, through them, rapidjson.
+  SET(SCHEDULER_SERVER_TEST_SUPPORT_WSREP_LIBS extra::rapidjson)
+ENDIF()
+
 ADD_STATIC_LIBRARY(mysql_scheduler_server_test_support
   ../../../../libs/mysql/scheduler/dependency_tracker_single_predecessor_example.cpp
   LINK_LIBRARIES mysql_concurrency_server extra::unordered_dense
+    ${SCHEDULER_SERVER_TEST_SUPPORT_WSREP_LIBS}
 )
 
 ADD_STATIC_LIBRARY(mysql_scheduler_test_support
