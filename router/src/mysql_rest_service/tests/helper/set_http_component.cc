@@ -25,7 +25,9 @@
 
 #include "helper/set_http_component.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "http/base/uri_path_matcher.h"

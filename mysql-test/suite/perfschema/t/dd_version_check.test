@@ -182,6 +182,10 @@ insert into test.pfs_published_schema
  values("MySQL 9.6.0", 90600,
         "ab76b543c43675ad8711267197970bee7dc2019284891c778d2c032d06066a7e");
 
+insert into test.pfs_published_schema
+ values("MySQL 26.07.00", 260700,
+        "e07c48fceb5c0738080366a28fc0139ef21391d2414ee719a56fdd2f341aadb6");
+
 create table test.pfs_check_table
   (id int NOT NULL AUTO_INCREMENT,
    t text NOT NULL,

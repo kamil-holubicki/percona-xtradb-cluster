@@ -1688,6 +1688,17 @@ std::optional<CostingReceiver::ProposeRefsResult> CostingReceiver::ProposeRefs(
 
   TABLE *const table = order_info.table;
   const int key_idx = order_info.key_idx;
+
+  // Index lookups on a multi-valued index bind only leading scalar key parts
+  // and traverse every array entry below that prefix, so they cannot claim any
+  // ordering. BuildInterestingOrders() leaves the ordinary order fields at
+  // zero for such an index, which keeps both forward and reverse REF
+  // unordered here. Assert on the registered orderings rather than the
+  // remapped ones, since an ordering that was pruned for being uninteresting
+  // also remaps to zero.
+  assert(!Overlaps(table->key_info[key_idx].flags, HA_MULTI_VALUED_KEY) ||
+         (order_info.forward_order == 0 && order_info.reverse_order == 0));
+
   const bool covering =
       IsClusteredPrimaryKey(table, key_idx) ||
       (!table->no_keyread && table->covering_keys.is_set(key_idx));
@@ -2674,6 +2685,53 @@ bool CostingReceiver::SetUpRangeScans(
   return false;
 }
 
+/**
+  Check whether a range scan on @p root reads only index entries that have the
+  same value for all key parts up to and including the array key part of a
+  multi-valued index. That is the case when the key parts form a chain of
+  single-point ranges down to the array key part, so that each qualifying row
+  is read exactly once and the key parts after the array key part are read in
+  index order.
+
+  @param root The range tree for the index, ie. SEL_TREE::keys[idx].
+ */
+static bool HasSinglePointMultiValuePrefix(const SEL_ROOT *root) {
+  for (unsigned expected_part = 0;; ++expected_part) {
+    if (root == nullptr || root->type != SEL_ROOT::Type::KEY_RANGE ||
+        root->elements != 1) {
+      return false;
+    }
+    const SEL_ARG *range = root->root->first();
+    if (range == nullptr || range->part != expected_part) {
+      return false;
+    }
+
+    if (!range->field->is_array()) {
+      if (!range->is_singlepoint()) return false;
+      root = range->next_key_part;
+      continue;
+    }
+
+    // SEL_ARG::is_singlepoint() cannot be used on the array key part, since
+    // Field_typed_array::key_cmp() on two key images always reports "not
+    // equal". Compare the two endpoints with the conversion field instead,
+    // which is the field the index entries are built from.
+    if (range->min_flag != 0 || range->max_flag != 0) return false;
+    const uchar *min_value = range->min_value;
+    const uchar *max_value = range->max_value;
+    if (range->maybe_null()) {
+      // The first byte is a NULL value indicator.
+      if (*min_value != *max_value) return false;
+      if (*min_value != 0) return true;  // This is "x IS NULL".
+      ++min_value;
+      ++max_value;
+    }
+    return down_cast<Field_typed_array *>(range->field)
+               ->get_conv_field()
+               ->key_cmp(min_value, max_value) == 0;
+  }
+}
+
 void CostingReceiver::ProposeRangeScans(
     int node_idx, double num_output_rows_after_filter, RANGE_OPT_PARAM *param,
     SEL_TREE *tree, Mem_root_array<PossibleRangeScan> *possible_scans,
@@ -2745,16 +2803,34 @@ void CostingReceiver::ProposeRangeScans(
     }
 
     // Now the ordered scans, if they are interesting.
+    const auto it = find_if(m_active_indexes->begin(), m_active_indexes->end(),
+                            [table, keynr](const ActiveIndexInfo &info) {
+                              return info.table == table &&
+                                     info.key_idx == static_cast<int>(keynr);
+                            });
+    assert(it != m_active_indexes->end());
+
+    // A multi-valued index only delivers the key parts after the array key
+    // part in order, and only for a range that reads a single value for the
+    // key parts up to and including the array key part. Any other range can
+    // read a row more than once, and out of order.
+    IndexOrderingInfo index_ordering;
+    if (!Overlaps(key->flags, HA_MULTI_VALUED_KEY)) {
+      index_ordering = {it->forward_order, it->reverse_order,
+                        it->reverse_order_without_extended_key_parts};
+    } else if (HasSinglePointMultiValuePrefix(tree->keys[scan.idx])) {
+      index_ordering = it->mvi_range_ordering;
+    } else if (TraceStarted(m_thd)) {
+      // Leave index_ordering empty, so that no ordered scan is proposed.
+      Trace(m_thd) << " - ordered range scan on " << key->name
+                   << " not proposed: the multi-valued index prefix through "
+                      "the array key part is not a single point\n";
+    }
+
     for (enum_order order_direction : {ORDER_ASC, ORDER_DESC}) {
-      const auto it =
-          find_if(m_active_indexes->begin(), m_active_indexes->end(),
-                  [table, keynr](const ActiveIndexInfo &info) {
-                    return info.table == table &&
-                           info.key_idx == static_cast<int>(keynr);
-                  });
-      assert(it != m_active_indexes->end());
       const int ordering_idx = m_orderings->RemapOrderingIndex(
-          order_direction == ORDER_ASC ? it->forward_order : it->reverse_order);
+          order_direction == ORDER_ASC ? index_ordering.forward_order
+                                       : index_ordering.reverse_order);
       if (ordering_idx == 0) {
         // Not an interesting order.
         continue;
@@ -2789,7 +2865,7 @@ void CostingReceiver::ProposeRangeScans(
           m_orderings->MoreOrderedThan(
               path.ordering_state,
               m_orderings->SetOrder(m_orderings->RemapOrderingIndex(
-                  it->reverse_order_without_extended_key_parts)),
+                  index_ordering.reverse_order_without_extended_key_parts)),
               /*obsolete_orderings=*/0);
 
       for (bool materialize_subqueries : {false, true}) {
@@ -3967,6 +4043,14 @@ bool CostingReceiver::ProposeTableScan(
 ProposeResult CostingReceiver::ProposeIndexScan(
     TABLE *table, int node_idx, double force_num_output_rows_after_filter,
     unsigned key_idx, bool reverse, int ordering_idx) {
+  // A full scan of a multi-valued index would be incorrect, as it returns one
+  // row per array element and no row at all for rows without an indexable
+  // element. We never get here for such an index: the engine reports it as
+  // neither ordered (HA_READ_ORDER) nor usable for index-only reads
+  // (HA_KEYREAD_ONLY), and index scans are only proposed for indexes that
+  // have an interesting order or are covering.
+  assert(!Overlaps(table->key_info[key_idx].flags, HA_MULTI_VALUED_KEY));
+
   if (table->pos_in_table_list->uses_materialization() ||
       (table->key_info[key_idx].flags & HA_FULLTEXT) != 0) {
     // Not yet implemented.
@@ -4471,6 +4555,8 @@ void CostingReceiver::ApplyPredicatesForBaseTable(
         path->set_cost(path->cost() + cost.cost_if_not_materialized);
         path->set_init_cost(path->init_cost() +
                             cost.init_cost_if_not_materialized);
+        path->set_init_once_cost(path->init_once_cost() +
+                                 cost.init_cost_if_not_materialized);
       }
       if (IsBitSet(i, absorbed_predicates.applied())) {
         // We already factored in this predicate when calculating
@@ -4880,9 +4966,13 @@ void MoveDegenerateJoinConditionToFilter(THD *thd, JoinHypergraph &graph,
   new_expr->left = expr->left;
   new_expr->right = expr->right;
 
-  JoinPredicate *new_edge = new (thd->mem_root) JoinPredicate{
-      new_expr, /*selectivity=*/1.0, (*edge)->estimated_bytes_per_row,
-      (*edge)->functional_dependencies, /*functional_dependencies_idx=*/{}};
+  JoinPredicate *new_edge =
+      new (thd->mem_root) JoinPredicate{new_expr,
+                                        /*selectivity=*/1.0,
+                                        (*edge)->estimated_bytes_per_row,
+                                        (*edge)->estimated_hash_join_key_width,
+                                        (*edge)->functional_dependencies,
+                                        /*functional_dependencies_idx=*/{}};
 
   // Use the filter path and the new join edge with no condition for creating
   // the hash join.
@@ -5427,7 +5517,7 @@ void CostingReceiver::ProposeHashJoin(
   const AccessPath *outer = join_path.hash_join().outer;
 
   const double key_width{[&]() {
-    double width{static_cast<double>(EstimateHashJoinKeyWidth(edge->expr))};
+    double width{static_cast<double>(edge->estimated_hash_join_key_width)};
 
     // If the edge is part of a cycle in the hypergraph, there may be other
     // usable join predicates in other edges.
@@ -5452,7 +5542,8 @@ void CostingReceiver::ProposeHashJoin(
           assert(other_edge->expr->type == RelationalExpression::INNER_JOIN);
           if (other_edge != edge &&
               PassesConflictRules(left | right, other_edge->expr)) {
-            width += EstimateHashJoinKeyWidth(other_edge->expr);
+            width +=
+                static_cast<double>(other_edge->estimated_hash_join_key_width);
           }
         }
       }
@@ -5734,6 +5825,10 @@ void CostingReceiver::ApplyDelayedPredicatesAfterJoin(
           } else {
             join_path->set_cost(join_path->cost() +
                                 cost.cost_if_not_materialized);
+            join_path->set_init_cost(join_path->init_cost() +
+                                     cost.init_cost_if_not_materialized);
+            join_path->set_init_once_cost(join_path->init_once_cost() +
+                                          cost.init_cost_if_not_materialized);
           }
           if (!already_applied_as_sargable) {
             filter_selectivity *= pred.selectivity;
@@ -6120,7 +6215,12 @@ void CostingReceiver::ProposeNestedLoopJoin(
       left_path->immediate_update_delete_table;
 
   const AccessPath *inner = join_path.nested_loop_join().inner;
+  // filter_cost is a bundled value: init + per-row cost. See FilterCost
+  // struct comment in cost_model.h (cost_if_not_materialized includes
+  // init_cost_if_not_materialized). We track init cost separately so it
+  // is charged once, not multiplied by the number of outer rows.
   double filter_cost = 0.0;
+  double filter_init_cost = 0.0;
 
   double right_path_already_applied_selectivity = 1.0;
   join_path.nested_loop_join().equijoin_predicates = OverflowBitset{};
@@ -6165,17 +6265,19 @@ void CostingReceiver::ProposeNestedLoopJoin(
           AlreadyAppliedAsSargable(condition, left_path, right_path);
       if (!subsumed) {
         equijoin_predicates.SetBit(join_cond_idx);
-        filter_cost += EstimateFilterCost(m_thd, rows_after_filtering,
-                                          properties.contained_subqueries)
-                           .cost_if_not_materialized;
+        const FilterCost fc = EstimateFilterCost(
+            m_thd, rows_after_filtering, properties.contained_subqueries);
+        filter_cost += fc.cost_if_not_materialized;
+        filter_init_cost += fc.init_cost_if_not_materialized;
         rows_after_filtering *= properties.selectivity;
       }
     }
     for (const CachedPropertiesForPredicate &properties :
          edge->expr->properties_for_join_conditions) {
-      filter_cost += EstimateFilterCost(m_thd, rows_after_filtering,
-                                        properties.contained_subqueries)
-                         .cost_if_not_materialized;
+      const FilterCost fc = EstimateFilterCost(m_thd, rows_after_filtering,
+                                               properties.contained_subqueries);
+      filter_cost += fc.cost_if_not_materialized;
+      filter_init_cost += fc.init_cost_if_not_materialized;
       rows_after_filtering *= properties.selectivity;
     }
     join_path.nested_loop_join().equijoin_predicates =
@@ -6226,12 +6328,20 @@ void CostingReceiver::ProposeNestedLoopJoin(
   // high (e.g. 1e6). A cost estimate of 1e-6 * 1e6 = 1 would be very
   // misleading if 'outer' produces a few rows. (@see AccessPath::m_init_cost
   // for a general description of init_cost.)
-  join_path.set_init_cost(outer->init_cost() + inner->init_cost());
+  join_path.set_init_cost(outer->init_cost() + inner->init_cost() +
+                          filter_init_cost);
+  // The subquery init cost is paid once per query, not once per rescan of
+  // this join. Record it in init_once_cost so that rescan_cost() of this
+  // path (used when it is itself the inner side of an enclosing NLJ)
+  // excludes it.
+  join_path.set_init_once_cost(outer->init_once_cost() +
+                               inner->init_once_cost() + filter_init_cost);
 
   const double first_loop_cost = inner->cost() + filter_cost;
 
+  const double filter_cost_per_row = filter_cost - filter_init_cost;
   const double subsequent_loops_cost =
-      (inner->rescan_cost() + filter_cost) *
+      (inner->rescan_cost() + filter_cost_per_row) *
       std::max(0.0, outer->num_output_rows() - 1.0);
 
   join_path.set_cost(outer->cost() + first_loop_cost + subsequent_loops_cost);
@@ -9563,6 +9673,17 @@ static AccessPath *FindBestQueryPlanInner(THD *thd, Query_block *query_block,
       GetNodesUnderLimit(graph, orderings, distinct_ordering_idx);
 
   if (InjectCastNodes(&graph)) return nullptr;
+
+  // Cache EstimateHashJoinKeyWidth() for each edge to avoid redundant
+  // recomputation during plan enumeration. This must happen after
+  // MakeJoinHypergraph() (which finalizes equijoin_conditions) and after
+  // InjectCastNodes() (which may wrap arguments in CAST nodes, changing
+  // max_char_length()). The cached values are read by ProposeHashJoin()
+  // via: EnumerateAllConnectedPartitions() -> FoundSubgraphPair() ->
+  // ProposeHashJoin().
+  for (JoinPredicate &edge : graph.edges) {
+    edge.estimated_hash_join_key_width = EstimateHashJoinKeyWidth(edge.expr);
+  }
 
   // Run the actual join optimizer algorithm. This creates an access path
   // for the join as a whole (with lowest possible cost, and thus also

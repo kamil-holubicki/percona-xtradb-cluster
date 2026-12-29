@@ -703,7 +703,7 @@ Summary:       MySQL Router
 Group:         Applications/Databases
 Provides:      mysql-router = %{version}-%{release}
 Obsoletes:     mysql-router < %{version}-%{release}
-%{?el7:Requires:  openssl-libs >= 1.0.2j}
+%{?el7:Requires:  openssl11-libs >= 1.1.1}
 %if 0%{?commercial}
 Obsoletes:     mysql-router-community < %{version}-%{release}
 %endif
@@ -1033,6 +1033,11 @@ install -d -m 0755 %{buildroot}/var/run/mysqlrouter
 cd $MBD/release
 make DESTDIR=%{buildroot} install
 
+%if 0%{?with_router} == 0
+install -d -m 0755 %{buildroot}%{_prefix}/libexec
+mv %{buildroot}%{_bindir}/mysqlrouter_mrs_client %{buildroot}%{_prefix}/libexec/
+%endif # !with_router
+
 # Install config and logrotate
 install -D -m 0644 packaging/rpm-common/mysql.logrotate %{buildroot}%{_sysconfdir}/logrotate.d/mysql
 install -D -m 0644 packaging/rpm-common/my.cnf %{buildroot}%{_sysconfdir}/my.cnf
@@ -1252,7 +1257,6 @@ fi
 %if 0%{?commercial}
 %attr(755, root, root) %{_libdir}/mysql/private/libpolyglot.so
 %endif # commercial
-
 %dir %{_libdir}/mysql/plugin
 %attr(755, root, root) %{_libdir}/mysql/plugin/adt_null.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/auth_socket.so
@@ -1269,6 +1273,7 @@ fi
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_validate_password.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_audit_api_message_emit.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_classic_hashing.so
+%attr(755, root, root) %{_libdir}/mysql/plugin/component_health_monitor.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_query_attributes.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_reference_cache.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_telemetry.so
@@ -1294,6 +1299,7 @@ fi
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_group_replication_flow_control_stats.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_group_replication_resource_manager.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/component_group_replication_elect_prefers_most_updated.so
+%attr(755, root, root) %{_libdir}/mysql/plugin/component_mysql_rest_service.so
 
 %if 0%{?mecab}
 %{_libdir}/mysql/mecab
@@ -1383,6 +1389,7 @@ fi
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_validate_password.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_audit_api_message_emit.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_classic_hashing.so
+%attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_health_monitor.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_query_attributes.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_reference_cache.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_telemetry.so
@@ -1408,6 +1415,7 @@ fi
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_group_replication_flow_control_stats.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_group_replication_resource_manager.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_group_replication_elect_prefers_most_updated.so
+%attr(755, root, root) %{_libdir}/mysql/plugin/debug/component_mysql_rest_service.so
 
 %if 0%{?mecab}
 %attr(755, root, root) %{_libdir}/mysql/plugin/debug/libpluginmecab.so
@@ -1660,6 +1668,10 @@ fi
 %if 0%{?commercial}
 %attr(755, root, root) %{_bindir}/mysql_test_jwt_generator
 %endif # commercial
+
+%if 0%{?with_router} == 0
+%{_prefix}/libexec/mysqlrouter_mrs_client
+%endif # !with_router
 
 %attr(755, root, root) %{_libdir}/mysql/plugin/auth.so
 %attr(755, root, root) %{_libdir}/mysql/plugin/auth_test_plugin.so
@@ -2030,6 +2042,9 @@ fi
 %endif # with_router
 
 %changelog
+* Sun Aug 30 2026 MySQL Release Engineering <mysql-build@oss.oracle.com> - 26.10.0
+- Added component_health_monitor to community
+
 * Fri Feb  6 2026 Harin Vadodaria <harin.vadodaria@oracle.com> - 9.7.0
 - Added component_object_policy
 

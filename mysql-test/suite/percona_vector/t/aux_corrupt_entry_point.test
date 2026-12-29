@@ -16,6 +16,8 @@ INSERT INTO t1 VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
                       (3, STRING_TO_VECTOR('[0,0,1,0]')),
                       (4, STRING_TO_VECTOR('[0,0,0,1]'));
 
+--echo # The row estimate must exceed the LIMIT for the vector path.
+ANALYZE TABLE t1;
 --echo # Drop the in-memory graph so the next query has to read the aux.
 --source include/restart_mysqld.inc
 

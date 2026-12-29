@@ -523,12 +523,13 @@ class partition_info {
                 by evaluate the partition_id on row by row basis.
   */
   enum enum_can_prune { PRUNE_NO = 0, PRUNE_DEFAULTS, PRUNE_YES };
-  bool can_prune_insert(THD *thd, enum_duplicates duplic, COPY_INFO &update,
-                        const mem_root_deque<Item *> &update_fields,
-                        const mem_root_deque<Item *> &fields, bool empty_values,
-                        enum_can_prune *can_prune_partitions,
-                        bool *prune_needs_default_values,
-                        MY_BITMAP *used_partitions);
+  bool can_prune_insert(
+      THD *thd, enum_duplicates duplic, COPY_INFO &update,
+      const mem_root_deque<Item *> &update_fields,
+      const mem_root_deque<Item *> &fields, bool empty_values,
+      const mem_root_deque<mem_root_deque<Item *> *> &insert_values,
+      enum_can_prune *can_prune_partitions, bool *prune_needs_default_values,
+      MY_BITMAP *used_partitions);
   bool has_same_partitioning(partition_info *new_part_info);
   inline bool is_partition_used(uint part_id) const {
     return bitmap_is_set(&read_partitions, part_id);
@@ -592,22 +593,6 @@ static inline void init_all_partitions_iterator(partition_info *part_info,
   part_iter->ret_null_part = part_iter->ret_null_part_orig = false;
   part_iter->get_next = get_next_partition_id_range;
 }
-
-/**
-   Fill output buffer with the name of the first partition / subpartition
-   found in the specified partition_info.
-
-   @param[in]  part_info       - Partition info.
-   @param[in]  normalized_path - Normalized path name of table and database
-   @param[out] first_name      - The name of the first partition.
-   Must be at least FN_REFLEN bytes long.
-
-   @return true - On failure.
-   @return false - On success.
-*/
-[[nodiscard]] bool fill_first_partition_name(const partition_info *part_info,
-                                             const char *normalized_path,
-                                             char *first_name);
 
 bool fill_partition_tablespace_names(partition_info *part_info,
                                      Tablespace_hash_set *tablespace_set);

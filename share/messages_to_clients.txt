@@ -11001,7 +11001,107 @@ ER_JDV_UNEXPECTED_INVALID_VALUE
   eng "Json Duality View contains invalid values. Please file a bug."
 
 #
-#  End of 9.x error messages (server-to-client).
+#  End of 9.7 error messages (server-to-client).
+#
+
+#
+# MySQL moves from semantic-style versioning to calendar-based versioning
+# starting with the 26.7 release base. Upgrade/downgrade compatibility is
+# tracked through compatibility lineage. The first calendar release base, 26.7,
+# belongs to the 9.7 CalVer compatibility lineage. If 28.4 becomes LTS, the
+# 9.7 lineage continues through 28.4. The first Innovation release after that,
+# 28.7, starts the 28.4 compatibility lineage.
+#
+
+################################################################################
+# Error numbers starting at 6900: server-to-client messages
+# for "9.7 cal-ver compatibility lineage (starts from 26.7)"
+################################################################################
+
+# Do NOT add messages intended for the error log here;
+# they belong in a separate file, messages_to_error_log.txt.
+#
+# Do NOT add messages to clients for server versions < 10 here;
+# they have their own sections above.
+#
+# See the FAQ at the end of the file for more information.
+
+start-error-number 6900
+
+ER_CRST_UNKNOWN_APPLIER_VERSION
+  eng "Invalid applier version specified in CHANGE REPLICATION SOURCE TO command. Refer to documentation for supported versions."
+
+ER_CRST_APPLIER_WORKER_COUNT_OUT_OF_RANGE
+  eng "Applier thread count out of bounds. Please specify a value between 1 and 1024."
+
+ER_CRST_APPLIER_WORKER_COUNT_ONLY_FOR_CSA
+  eng "Applier worker count can only be configured when using CSA applier version."
+
+ER_CSA_UNSUPPORTED_UNTIL_COND
+  eng "Change Stream Applier accepts the following UNTIL conditions: SQL_BEFORE_GTIDS and SQL_AFTER_GTIDS"
+
+ER_CRST_APPLIER_EVENT_MEMORY_LIMIT_ONLY_FOR_CSA
+  eng "Applier event memory limit can only be configured when using CSA applier version."
+
+ER_WARN_CRST_APPLIER_EVENT_MEMORY_LIMIT_OUT_OF_RANGE
+  eng "Applier event memory limit out of bounds. Actual limit has been set to the max_allowed_packet."
+
+ER_CSA_CRST_DELAYED_APPLIER_NOT_SUPPORTED
+  eng "The Change Stream Applier does not currently support the SOURCE_DELAY option of the CHANGE REPLICATION SOURCE TO command. Please unset SOURCE_DELAY when using CSA."
+
+ER_CSA_CRST_REQUIREMENT_ROW_FORMAT
+  eng "The Change Stream Applier currently supports row-based replication. Please set REQUIRE_ROW_FORMAT to 1 when using CSA."
+
+ER_CSA_CRST_REQUIREMENT_GTID_ONLY
+  eng "The Change Stream Applier currently supports row-based replication with GTIDs. Please set GTID_ONLY to 1 when using CSA."
+
+ER_DA_CANNOT_REPLICATE_WITHOUT_BINLOG
+  eng "Cannot replicate from source as it does not have logical log enabled. Check source configuration to enable it."
+
+ER_REPLICA_IDENTITY_CONFLICT
+  eng "A dump thread for replica UUID '%s' or server ID %u already exists under a different authenticated account."
+
+ER_BULK_READER_PATH_IS_DIRECTORY
+  eng "Bulk Reader: Path is a directory, expected a file: %s"
+
+ER_JDV_COLUMN_TAG_NOT_SUPPORTED_FOR_SUBQUERY
+  eng "Column tags are supported only for column projections at JSON path '%s'."
+
+ER_JDV_UPDATE_COLUMN_TAG_NOT_SUPPORTED_FOR_PK
+  eng "The UPDATE column tag is not supported for a primary key projection at JSON path '%s'."
+
+ER_MRS_COMPONENT_UDF_ERROR
+  eng "The function '%s' failed. %s"
+
+ER_MRS_KEYRING_INIT_ERROR
+  eng "Failed to initialize Keyring."
+
+ER_MRS_CONFIG_INIT_ERROR
+  eng "Failed to initialize configuration handler."
+
+ER_MRS_SYSVARS_INIT_ERROR
+  eng "Failed to initialize system variables handler."
+
+ER_MRS_SYSVARS_REGISTER_ERROR
+  eng "Failed to register system variables."
+
+ER_MRS_STATUSVARS_INIT_ERROR
+  eng "Failed to initialize status variables handler."
+
+ER_MRS_STATUSVARS_REGISTER_ERROR
+  eng "Failed to register status variables."
+
+ER_MRS_UDFS_INIT_ERROR
+  eng "Failed to initialize UDF handler."
+
+ER_MRS_UDFS_REGISTER_ERROR
+  eng "Failed to register UDFs."
+
+ER_MRS_BACKEND_INIT_ERROR
+  eng "Failed to initialize backend."
+
+#
+#  End of "9.7 cal-ver compatibility lineage (starts from 26.7)" error messages (server-to-client).
 #
 
 #

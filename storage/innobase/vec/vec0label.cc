@@ -59,33 +59,18 @@ uint64_t Vec_label_counter::assign(dict_table_t *table, bool persist) {
 
   if (!persist) return id;
 
-  /* Persist the advance as dynamic metadata, autoinc-style: the redo
-  record makes the id durable the moment it is consumed, so a label can
-  never be reissued - not across restart, not across crash, and whether
-  or not the id ever reaches the aux table. Rolled-back inserts consume
-  ids that the aux maximum cannot see, which is why the aux cannot be
-  the source of truth for this.
+  /* Persist the advance as dynamic metadata, autoinc-style: the id is
+  written to DDTableBuffer the moment it is consumed, so a label can never
+  be reissued - not across restart, not across crash, and whether or not
+  the id ever reaches the aux table. Rolled-back inserts consume ids that
+  the aux maximum cannot see, which is why the aux cannot be the source of
+  truth for this. */
+  persist_counter(table, id);
 
-  The write runs outside any active mini-transaction, so it gets a
-  dedicated one. Upstream avoids that by logging into the row's own mtr
-  (WL#6204: "we should not introduce a new mtr ... mtr_commit would be
-  time consuming"), which we could do from row_ins_clust_index_entry_low -
-  at the price of covering the paths that never reach it, the DDL builder
-  among them. Logging where the id is assigned covers every one of them. */
-  mtr_t mtr;
-  mtr.start();
-  const bool to_buffer = log(table, id, &mtr);
-  mtr.commit();
-
-  /* The record for `id` is committed to the log and the watermark was
-  raised before it was written, so a checkpoint landing here sees a
-  watermark that already covers the record. Parking a test here is how
-  percona_vector.counter_stale_buffer pins that. */
+  /* `id` is in DDTableBuffer, so a crash landing here cannot hand it out
+  again. Parking a test here is how percona_vector.counter_stale_buffer
+  pins that. */
   DEBUG_SYNC_C("vec_id_record_committed");
-
-  if (to_buffer) {
-    dict_table_persist_to_dd_table_buffer(table);
-  }
 
   return id;
 }
@@ -97,58 +82,30 @@ void Vec_label_counter::raise_watermark(dict_table_t *table, uint64_t value) {
   }
 }
 
-bool Vec_label_counter::log(dict_table_t *table, uint64_t value, mtr_t *mtr) {
-  /* Raise the watermark FIRST, before the dirty handshake below. That
-  order is the whole interlock with the checkpoint, and it is upstream's:
-  dict_table_autoinc_log raises, then marks dirty, then logs.
+void Vec_label_counter::persist_counter(dict_table_t *table, uint64_t value) {
+  /* Raise the watermark FIRST, then mark the table dirty and write it to
+  DDTableBuffer. Any write of the table's metadata that starts after the
+  raise - ours, or a concurrent one from another assigner, eviction or
+  dict_persist_to_dd_table_buffer() - reads a watermark that covers
+  `value`. Ours always runs: dict_table_mark_dirty() makes the table
+  METADATA_DIRTY, so dict_table_persist_to_dd_table_buffer() either
+  writes it, or finds that a writer that took dict_persist->mutex after
+  the mark - and so after the raise - has already done so.
 
-  Whatever the thread then reads from dirty_status, the record it is about
-  to write is accounted for:
+  DEVIATION FROM dict_table_autoinc_persist: no preallocation and no fast
+  path. Autoinc skips the write while a value preallocated ahead of it
+  (innodb_autoinc_preallocate) covers it, and writes the exact value back
+  at shutdown. Here every assignment is written, so DDTableBuffer always
+  holds the exact counter and no label is burnt across restarts; the write
+  is small next to the graph insert that follows it.
 
-    reads METADATA_DIRTY     the read beat the checkpoint's store of
-                             METADATA_BUFFERED, so the raise - earlier in
-                             program order - beat the checkpoint's read of
-                             the watermark, and the buffer already has it.
-
-    reads METADATA_BUFFERED  dict_table_mark_dirty blocks on
-                             dict_persist->mutex until the checkpoint has
-                             taken its LSN, so this record lands above the
-                             cap and recovery scans it.
-
-  There is no third case. Raising after the record instead leaves both
-  branches meaningless: a
-  checkpoint in between writes the OLD value to DDTableBuffer, clears the
-  dirty flag, and moves the checkpoint past a record nothing will read
-  again. percona_vector.counter_stale_buffer is that window.
-
-  DEVIATION FROM dict_table_autoinc_log: no per-table mutex. The autoinc
-  watermark is a plain integer whose read-compare-store max needs
-  autoinc_persisted_mutex; ours is a std::atomic and a CAS-max gives the
-  same never-regress guarantee. The interlock above needs only that the
-  raise precede the dirty read in program order, which it does.
-
-  And no skip test. Upstream logs only when the value exceeds the
-  watermark (WL#6204: "We only write logs when counter is 0 or is bigger
-  than table::autoinc_persisted"), which saves redo but lets a racing
-  assigner with a smaller value write nothing at all, trusting a record
-  that may never be written - see PS-autoinc-persist-crash-window.md. We
-  always log. The mtr the caller hands us is committed either way, so the
-  cost is one record in an mtr that was being committed anyway. */
+  DEVIATION FROM the autoinc watermark: no per-table mutex. The autoinc
+  watermark needs autoinc_persisted_mutex because the slow path lowers it
+  back to the exact value; ours only ever grows, so a CAS-max suffices. */
   raise_watermark(table, value);
 
-  if (table->dirty_status.load() != METADATA_DIRTY) {
-    dict_table_mark_dirty(table);
-  }
-  ut_ad(table->in_dirty_dict_tables_list);
-
-  PersistentTableMetadata metadata(table->id, table->version);
-  metadata.set_vec_next_id(value);
-
-  Persister *persister = dict_persist->persisters->get(PM_TABLE_VEC_IDX_ID);
-  persister->write_log(table->id, metadata, mtr);
-  /* No need to flush due to performance reason */
-
-  return (dict_persist->check_persist_immediately());
+  dict_table_mark_dirty(table);
+  dict_table_persist_to_dd_table_buffer(table);
 }
 
 void Vec_label_counter::write_to_dd(dd::Properties &se_private_data,

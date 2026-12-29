@@ -29,7 +29,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 The hidden label column percona_vec_aux_id of a vector-indexed table, and
 its per-table counter.
 
-Vec_label_counter owns the counter: assigning labels, redo-logging each
+Vec_label_counter owns the counter: assigning labels, persisting each
 advance, and carrying the value through the table definition. The counter
 state itself lives in dict_table_t (vec_aux_autoinc_next_id and
 vec_aux_autoinc_persisted), like autoinc. The free functions below read
@@ -63,15 +63,11 @@ class Vec_label_counter {
   @return the label */
   static uint64_t assign(dict_table_t *table, bool persist);
 
-  /** Write redo logs for the hidden vec_idx_id counter of a
-  vector-indexed table when it advances past the persisted watermark -
-  the dict_table_autoinc_log analog.
+  /** Write the hidden vec_idx_id counter of a vector-indexed table to
+  DDTableBuffer after it advanced - the dict_table_autoinc_persist analog.
   @param[in,out]  table   table whose counter advanced
-  @param[in]      value   counter value AFTER the assignment
-  @param[in,out]  mtr     mini-transaction carrying the redo record
-  @return true if the change should be persisted to the DD buffer table
-  immediately (mirror of dict_table_autoinc_log's contract). */
-  static bool log(dict_table_t *table, uint64_t value, mtr_t *mtr);
+  @param[in]      value   counter value AFTER the assignment */
+  static void persist_counter(dict_table_t *table, uint64_t value);
 
   /** Store the next percona_vec_aux_id label in a table definition.
   @param[in,out]  se_private_data  dd::Table::se_private_data
@@ -101,8 +97,8 @@ class Vec_label_counter {
  private:
   /** Raise the persisted watermark of a table's vector label counter to
   value, never lowering it: a CAS-max, since racing assigners raise it
-  concurrently. log() calls it before writing the record, and says why
-  that order is the safe one.
+  concurrently. persist_counter() calls it before writing the counter, and says
+  why that order is the safe one.
   @param[in,out]  table  the table
   @param[in]      value  the id about to be logged */
   static void raise_watermark(dict_table_t *table, uint64_t value);

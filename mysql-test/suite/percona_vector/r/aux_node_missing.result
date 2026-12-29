@@ -23,6 +23,10 @@ SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0,0,0]'), 'euclidean') LIMIT 1;
 id
 1
+# The row estimate must exceed the LIMIT for the vector path.
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
 # Drop the in-memory graph so the next query has to read the aux.
 # restart
 SET DEBUG = '+d,vec_aux_node_missing';

@@ -115,6 +115,7 @@ SET(TESTS
   collation_loader
   cost_estimate
   decimal
+  dh_ecdh_config
   dns_srv_data
   dphyp
   filesort_buffer
@@ -155,10 +156,12 @@ SET(TESTS
   mysys_my_read
   mysys_my_symlink
   mysys_my_system
+  mysys_system_info
   mysys_my_time
-  mysys_my_version
+  mysys_my_clone
   mysys_my_write
   mysys_pathfuncs
+  mysys_stack_pointer
   opt_recperkey
   overflow_bitset
   partitioned_rwlock
@@ -211,6 +214,7 @@ SET(SERVER_TESTS
   dd_properties
   dd_schema
   dd_sdi
+  dd_server_version_transition
   dd_string_type
   dd_table
   debug_sync
@@ -273,6 +277,7 @@ SET(SERVER_TESTS
   make_sortkey
   mdl_sync
   my_decimal
+  mysql_command_consumer
   mysqld_funcs
   opt_costconstants
   opt_costmodel
@@ -283,6 +288,9 @@ SET(SERVER_TESTS
   persisted_variables
   print_utils
   protocol_classic
+  rpl_applier_monitor
+  rpl_dependency_adapter_lwm
+  rpl_resource_monitor
   regexp_engine
   regexp_facade
   security_context
@@ -437,6 +445,27 @@ FOREACH(test ${TESTS})
   )
 ENDFOREACH()
 
+MYSQL_ADD_EXECUTABLE(mysys_system_info_unsupported-t
+  mysys_system_info_unsupported-t.cc
+  ${CMAKE_SOURCE_DIR}/components/library_mysys/system_info.cc
+  ${CMAKE_SOURCE_DIR}/components/library_mysys/my_system_api/system_info_unsupported.cc
+  COMPILE_DEFINITIONS ${DISABLE_PSI_DEFINITIONS}
+  ENABLE_EXPORTS
+  EXCLUDE_FROM_ALL
+  LINK_LIBRARIES sqlgunitlib gunit_small extra::boost
+  SKIP_INSTALL
+  ADD_GCOV_TEST mysys_system_info_unsupported
+)
+
+# Exercise the portable Linux mountinfo parser on Apple without adding it to
+# the Apple production library.
+IF(APPLE)
+  TARGET_SOURCES(mysys_system_info-t PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/library_mysys/my_system_api/system_info_linux_procfs.cc)
+  TARGET_SOURCES(merge_small_tests-t PRIVATE
+    ${CMAKE_SOURCE_DIR}/components/library_mysys/my_system_api/system_info_linux_procfs.cc)
+ENDIF()
+
 # vector_distance per-tier benchmark — all SIMD tiers × 12 sizes × all metrics.
 # Unavailable tiers (wrong ISA or CPU) are skipped at runtime via GTEST_SKIP().
 MYSQL_ADD_EXECUTABLE(vector_distance_benchmark-t vector_distance_benchmark-t.cc
@@ -480,13 +509,18 @@ ENDIF()
 
 FOREACH(test ${SERVER_TESTS})
   SET(SRC_FILES ${test}-t.cc)
+  SET(TEST_LINK_LIBRARIES gunit_large server_unittest_library)
   IF(test MATCHES "table_cache")
     LIST(APPEND SRC_FILES ../../storage/example/ha_example.cc)
+  ENDIF()
+  IF(test STREQUAL "dd_server_version_transition")
+    SET(TEST_LINK_LIBRARIES gmock_main ${GTEST_LIBRARIES}
+      server_unittest_library)
   ENDIF()
   MYSQL_ADD_EXECUTABLE(${test}-t ${SRC_FILES}
     ENABLE_EXPORTS
     EXCLUDE_FROM_ALL
-    LINK_LIBRARIES gunit_large server_unittest_library
+    LINK_LIBRARIES ${TEST_LINK_LIBRARIES}
     SKIP_INSTALL
     ADD_GCOV_TEST ${test}
   )
@@ -559,11 +593,13 @@ ADD_SUBDIRECTORY(memory)
 ADD_SUBDIRECTORY(containers)
 ADD_SUBDIRECTORY(locks)
 ADD_SUBDIRECTORY(changestreams)
+ADD_SUBDIRECTORY(libs/concurrency)
 ADD_SUBDIRECTORY(libs/gtids)
 ADD_SUBDIRECTORY(libs/iterators)
 ADD_SUBDIRECTORY(libs/math)
 ADD_SUBDIRECTORY(libs/meta)
 ADD_SUBDIRECTORY(libs/ranges)
+ADD_SUBDIRECTORY(libs/scheduler)
 ADD_SUBDIRECTORY(libs/serialization)
 ADD_SUBDIRECTORY(libs/sets)
 ADD_SUBDIRECTORY(libs/strconv)

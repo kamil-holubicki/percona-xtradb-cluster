@@ -1696,48 +1696,47 @@ bool Table_ref::create_materialized_table(THD *thd) {
   assert((is_table_function() || derived_query_expression()) &&
          uses_materialization() && table);
 
-  if (!table->is_created()) {
-    Derived_refs_iterator it(this);
-    while (TABLE *t = it.get_next())
-      if (t->is_created()) {
-        assert(table->in_use == nullptr || table->in_use == thd);
-        table->in_use = thd;
-        // CTE clones share a TABLE_SHARE but have separate handlers (set at
-        // preparation time). If the first clone triggered TempTable->InnoDB
-        // fallback, this clone's handler still points to TempTable. Detect the
-        // mismatch and replace with the correct engine to avoid opening the
-        // wrong handler (which would fail with "table doesn't exist").
-        if (table->file->ht != t->file->ht) {
-          ::destroy_at(table->file);
-          table->file = get_new_handler(table->s, false,
-                                        table->s->alloc_for_tmp_file_handler,
-                                        t->file->ht);
-          if (table->file == nullptr) return true;
-          table->file->change_table_ptr(table, table->s);
-          if (table->file->set_ha_share_ref(&table->s->ha_share)) {
-            ::destroy_at(table->file);
-            return true;
-          }
-        }
-        if (open_tmp_table(table)) return true; /* purecov: inspected */
-        break;
-      }
+  // Don't create result table if table is already created.
+  if (table->is_created()) {
+    return false;
   }
 
   /*
-    Don't create result table if:
-    1) Table is already created, or
-    2) Table is a constant one with all NULL values.
+    For a CTE, table may have been created through some other reference.
+    Loop over all references and open the table, if possible.
   */
-  if (table->is_created() ||                           // 1
-      (query_block->join != nullptr &&                 // 2
-       (query_block->join->const_table_map & map())))  // 2
-  {
-    /*
-      At this point, a const table should have null rows.
-      Exception being a shared CTE.
-    */
+  Derived_refs_iterator it(this);
+  while (TABLE *t = it.get_next()) {
+    if (t->is_created()) {
+      assert(table->in_use == nullptr || table->in_use == thd);
+      table->in_use = thd;
+      // CTE clones share a TABLE_SHARE but have separate handlers (set at
+      // preparation time). If the first clone triggered TempTable->InnoDB
+      // fallback, this clone's handler still points to TempTable. Detect the
+      // mismatch and replace with the correct engine to avoid opening the
+      // wrong handler (which would fail with "table doesn't exist").
+      if (table->file->ht != t->file->ht) {
+        ::destroy_at(table->file);
+        table->file = get_new_handler(
+            table->s, false, table->s->alloc_for_tmp_file_handler, t->file->ht);
+        if (table->file == nullptr) return true;
+        table->file->change_table_ptr(table, table->s);
+        if (table->file->set_ha_share_ref(&table->s->ha_share)) {
+          ::destroy_at(table->file);
+          return true;
+        }
+      }
+      if (open_tmp_table(table)) return true; /* purecov: inspected */
+      assert(table->is_created());
+      return false;
+    }
+  }
+
+  // Don't create result table if table is a constant one with all NULL rows.
+  if (query_block->join != nullptr &&
+      (query_block->join->const_table_map & map())) {
 #ifndef NDEBUG
+    // Assert that const table has one NULL row, unless it is a CTE.
     QEP_TAB *tab = table->reginfo.qep_tab;
     assert((common_table_expr() != nullptr &&
             common_table_expr()->references.size() > 1) ||

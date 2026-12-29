@@ -80,7 +80,7 @@ permissions:
   contents: read
 
 env:
-  PARENT_BRANCH: '9.7'
+  PARENT_BRANCH: 'trunk'
   BUILD_PARAMS_TYPE: normal
   COMPILER: gcc
   COMPILER_VER: ${{ inputs.compiler_ver }}
@@ -784,7 +784,7 @@ jobs:
           exit 1
 
   # UNTRUSTED. PR code (Debug) or the dispatched branch HEAD (RelWithDebInfo
-  # nightly) runs here. Build shape ported from azure-pipelines.yml on 9.7
+  # nightly) runs here. Build shape ported from azure-pipelines.yml on trunk
   # (per Przemek 2026-05-18: ".cirrus.yml is just a simplified port from
   # Azure"). Deviations (compiler selection via COMPILER_VER, MTR
   # libeatmydata, -j cap at 16) are annotated inline.
@@ -929,8 +929,8 @@ jobs:
           ccache -p | grep -E "max_size|cache_dir"
           ccache --zero-stats
 
-      # Azure `*** cmake ...` step, 9.7 Linux non-inverted branch.
-      - name: cmake (Azure parity, 9.7 Linux non-inverted)
+      # Azure `*** cmake ...` step, trunk Linux non-inverted branch.
+      - name: cmake (Azure parity, trunk Linux non-inverted)
         run: |
           set -eux
           mkdir bin && cd bin

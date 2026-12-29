@@ -275,6 +275,11 @@ struct File_cursor : public Load_cursor {
   @return DB_SUCCESS, DB_END_OF_INDEX or error code. */
   [[nodiscard]] dberr_t next() noexcept override;
 
+  /** @return the underlying index for the file reader. */
+  [[nodiscard]] const dict_index_t *index() const noexcept {
+    return m_reader.m_index;
+  }
+
  private:
   /** Prepare to fetch the current row.
   @return DB_SUCCESS, DB_END_OF_INDEX or error code. */
@@ -1298,7 +1303,7 @@ bool Builder::create_file(ddl::file_t &file) noexcept {
 }
 
 dberr_t Builder::append(ddl::file_t &file, IO_buffer io_buffer,
-                        void *crypt_buffer, uint32_t space_id) noexcept {
+                        byte *crypt_buffer, uint32_t space_id) noexcept {
   auto err = ddl::pwrite(file.m_file.get(), io_buffer.first, io_buffer.second,
                          file.m_size, crypt_buffer, space_id);
 
@@ -1332,14 +1337,22 @@ void Builder::batch_insert_deep_copy_tuples(size_t thread_id) noexcept {
 dberr_t Builder::key_buffer_sort(size_t thread_id) noexcept {
   auto key_buffer = m_thread_ctxs[thread_id]->m_key_buffer;
 
-  if (key_buffer->is_unique()) {
+  if (key_buffer->is_duplicate_check_required()) {
     auto index = key_buffer->m_index;
     Dup dup = {index, m_ctx.m_table, m_ctx.m_col_map, 0};
 
     key_buffer->sort(&dup);
 
     if (dup.m_n_dup > 0) {
-      if (set_error(DB_DUPLICATE_KEY)) {
+      /* A non-unique secondary index includes the clustered-key columns in
+      its internal records. Therefore, a complete duplicate secondary record
+      identifies a duplicate primary key, which must be reported as PRIMARY. */
+      const auto duplicate_primary_key =
+          !index->is_clustered() && !dict_index_is_unique(index);
+
+      if (duplicate_primary_key
+              ? m_ctx.set_error(DB_DUPLICATE_KEY, SERVER_CLUSTER_INDEX_ID)
+              : set_error(DB_DUPLICATE_KEY)) {
         dup.report();
       }
       return get_error();
@@ -2184,7 +2197,7 @@ space_id_t Builder::get_space_id() {
                               : dict_sys_t::s_invalid_space_id;
 }
 
-dberr_t Builder::finalize(bool apply_log) noexcept {
+void Builder::finalize(bool apply_log) noexcept {
   ut_a(m_ctx.m_need_observer);
   ut_a(get_state() == State::FINISH);
 
@@ -2216,8 +2229,6 @@ dberr_t Builder::finalize(bool apply_log) noexcept {
   if (err != DB_SUCCESS) {
     set_error(err);
   }
-
-  return err;
 }
 
 dberr_t Builder::merge_sort(size_t thread_id) noexcept {
@@ -2286,7 +2297,6 @@ dberr_t Builder::finish() noexcept {
     thread_ctx->m_file.m_file.close();
   }
 
-  dberr_t err{DB_SUCCESS};
   if (get_error() == DB_SUCCESS && !m_index->table->is_temporary()) {
     bool apply_log = true;
     /* Do not apply any online log. */
@@ -2297,10 +2307,7 @@ dberr_t Builder::finish() noexcept {
       ut_a(m_index->online_status == ONLINE_INDEX_COMPLETE);
       apply_log = false;
     }
-    err = finalize(apply_log);
-    if (err != DB_SUCCESS) {
-      set_error(err);
-    }
+    finalize(apply_log);
   }
 
   set_next_state();

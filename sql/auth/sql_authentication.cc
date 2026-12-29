@@ -1299,7 +1299,6 @@ plugin_ref Cached_authentication_plugins::get_cached_plugin_ref(
 */
 int security_level(void) {
   int current_sec_level = 2;
-#if OPENSSL_VERSION_NUMBER >= 0x10100000L
   /*
     create a temporary SSL_CTX, we're going to use it to fetch
     the current OpenSSL security level. So that we can generate
@@ -1320,7 +1319,6 @@ int security_level(void) {
 
   /* get rid of temp_ssl_ctx, we're done with it */
   SSL_CTX_free(temp_ssl_ctx);
-#endif
   DBUG_EXECUTE_IF("crypto_policy_3", current_sec_level = 3;);
   return current_sec_level;
 }
@@ -1932,6 +1930,9 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio, const char *data,
   end = (char *)memcpy(end, data, AUTH_PLUGIN_DATA_PART_1_LENGTH);
   end += AUTH_PLUGIN_DATA_PART_1_LENGTH;
   *end++ = 0;
+
+  DBUG_PRINT("info", ("server offered capabilities: %lu",
+                      protocol->get_client_capabilities()));
 
   int2store(end, static_cast<uint16>(protocol->get_client_capabilities()));
   /* write server characteristics: up to 16 bytes allowed */
@@ -2582,7 +2583,8 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user) {
       if (!(cert = SSL_get_peer_certificate(ssl))) return true;
       /* If X509 issuer is specified, we check it... */
       if (acl_user->x509_issuer) {
-        char *ptr = X509_NAME_oneline(X509_get_issuer_name(cert), nullptr, 0);
+        char *ptr = X509_NAME_oneline(
+            const_cast<X509_NAME *>(X509_get_issuer_name(cert)), nullptr, 0);
         DBUG_PRINT("info", ("comparing issuers: '%s' and '%s'",
                             acl_user->x509_issuer, ptr));
         if (strcmp(acl_user->x509_issuer, ptr)) {
@@ -2596,7 +2598,8 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user) {
       }
       /* X509 subject is specified, we check it .. */
       if (acl_user->x509_subject) {
-        char *ptr = X509_NAME_oneline(X509_get_subject_name(cert), nullptr, 0);
+        char *ptr = X509_NAME_oneline(
+            const_cast<X509_NAME *>(X509_get_subject_name(cert)), nullptr, 0);
         DBUG_PRINT("info", ("comparing subjects: '%s' and '%s'",
                             acl_user->x509_subject, ptr));
         if (strcmp(acl_user->x509_subject, ptr)) {
@@ -3055,6 +3058,27 @@ static char *get_41_lenc_string(char **buffer, size_t *max_bytes_available,
   return str;
 }
 
+static void negotiate_capabilities(Protocol_classic *protocol,
+                                   ulong client_capabilities,
+                                   ulong server_capabilities) {
+  ulong negotiated_capabilities = client_capabilities & server_capabilities;
+  if (negotiated_capabilities != client_capabilities) {
+    ulong extra_capabilities [[maybe_unused]] =
+        client_capabilities & ~server_capabilities;
+    // This can happen:
+    // - with malicious clients
+    // - with broken mysql clients, cli_calculate_client_flag() does
+    //   not filter out CLIENT_ZSTD_COMPRESSION_ALGORITHM properly.
+    DBUG_PRINT("error",
+               ("Dismissing non negotiated capabilities client = %lu, server = "
+                "%lu, extra = %lu)",
+                client_capabilities, server_capabilities, extra_capabilities));
+  }
+
+  // Never blindly use client_capabilities, it is not trusted.
+  protocol->set_client_capabilities(negotiated_capabilities);
+}
+
 /* the packet format is described in send_client_reply_packet() */
 static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
                                             uchar **buff, size_t pkt_len) {
@@ -3066,6 +3090,7 @@ static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
       protocol->has_client_capability(CLIENT_COMPRESS);
   const bool is_server_supports_zstd =
       protocol->has_client_capability(CLIENT_ZSTD_COMPRESSION_ALGORITHM);
+  ulong server_offered_capabilities = protocol->get_client_capabilities();
   assert(mpvio->status == MPVIO_EXT::FAILURE);
 
   uint charset_code = 0;
@@ -3085,7 +3110,7 @@ static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
   */
   if (bytes_remaining_in_packet < 2) return packet_error;
 
-  protocol->set_client_capabilities(uint2korr(end));
+  negotiate_capabilities(protocol, uint2korr(end), server_offered_capabilities);
 
   bool is_client_proto_41 = protocol->has_client_capability(CLIENT_PROTOCOL_41);
 
@@ -3095,7 +3120,8 @@ static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
   */
   if (bytes_remaining_in_packet == 4 &&
       protocol->has_client_capability(CLIENT_SSL)) {
-    protocol->set_client_capabilities(uint4korr(end));
+    negotiate_capabilities(protocol, uint4korr(end),
+                           server_offered_capabilities);
     mpvio->max_client_packet_length = 0xfffff;
     charset_code = global_system_variables.character_set_client->number;
     goto skip_to_ssl;
@@ -3111,7 +3137,8 @@ static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
   if (!packet_has_required_size) return packet_error;
 
   if (is_client_proto_41) {
-    protocol->set_client_capabilities(uint4korr(end));
+    negotiate_capabilities(protocol, uint4korr(end),
+                           server_offered_capabilities);
     mpvio->max_client_packet_length = uint4korr(end + 4);
     charset_code = (uint)(uchar) * (end + 8);
     /*
@@ -3120,7 +3147,8 @@ static size_t parse_client_handshake_packet(THD *thd, MPVIO_EXT *mpvio,
     end += AUTH_PACKET_HEADER_SIZE_PROTO_41;
     bytes_remaining_in_packet -= AUTH_PACKET_HEADER_SIZE_PROTO_41;
   } else {
-    protocol->set_client_capabilities(uint2korr(end));
+    negotiate_capabilities(protocol, uint2korr(end),
+                           server_offered_capabilities);
     mpvio->max_client_packet_length = uint3korr(end + 2);
     end += AUTH_PACKET_HEADER_SIZE_PROTO_40;
     bytes_remaining_in_packet -= AUTH_PACKET_HEADER_SIZE_PROTO_40;
@@ -5581,7 +5609,7 @@ class X509_gen {
     if (!X509_set_pubkey(x509, pkey)) goto err;
 
     /** Set CN value in subject */
-    name = X509_get_subject_name(x509);
+    name = X509_NAME_new();
     if (!name) goto err;
 
     if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
@@ -5589,10 +5617,19 @@ class X509_gen {
                                     0))
       goto err;
 
+    if (!X509_set_subject_name(x509, name)) goto err;
+
     /** Set Issuer */
-    if (!X509_set_issuer_name(
-            x509, self_sign ? name : X509_get_subject_name(ca_x509)))
-      goto err;
+    {
+      const X509_NAME *issuer_name =
+          self_sign ? name : X509_get_subject_name(ca_x509);
+      if (!issuer_name) goto err;
+      if (!X509_set_issuer_name(x509, const_cast<X509_NAME *>(issuer_name)))
+        goto err;
+    }
+
+    X509_NAME_free(name);
+    name = nullptr;
 
     /** Add X509v3 extensions */
     X509V3_set_ctx(&v3ctx, self_sign ? x509 : ca_x509, x509, nullptr, nullptr,
@@ -5612,6 +5649,7 @@ class X509_gen {
 
     return x509;
   err:
+    if (name) X509_NAME_free(name);
     if (x509) X509_free(x509);
     return nullptr;
   }

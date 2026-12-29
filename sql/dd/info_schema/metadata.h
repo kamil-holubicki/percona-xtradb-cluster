@@ -298,17 +298,28 @@ namespace info_schema {
   - WL#16779 User controlled aliasing for 'utf8'
   A new sql_mode INTERPRET_UTF8_AS_UTF8MB4
 
-  90704:
+  260700:
   ----------------------------------------------------------------------------
   Changes:
   - PS-11264: Vector index support in Data Dictionary
   Changed definition of I_S.STATISTICS view to correctly display vector indexes.
+
+  261000:
+  ----------------------------------------------------------------------------
+  Changes:
+  - WL#17054 Introduce Support for CHECK/NO CHECK at Table and Column Level,
+  and UPDATE/NO UPDATE at Column Level in JSON Duality View
 */
 
-static const uint IS_DD_VERSION = 90704;
+static const uint IS_DD_VERSION = 261000;
 static_assert((IS_DD_VERSION <= MYSQL_VERSION_ID) ||
                   ((IS_DD_VERSION == 800201) && (MYSQL_VERSION_ID >= 80020)),
               "This release can not use a version number from the future");
+
+// Memento for us to remember to bump the version on the next upstream release
+// See notes to 260700 bump above. Our guess is that this will be the next
+// upstream version.
+static_assert(IS_DD_VERSION == MYSQL_VERSION_ID);
 
 /**
   Initialize INFORMATION_SCHEMA system views.

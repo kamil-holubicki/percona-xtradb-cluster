@@ -67,11 +67,11 @@ parameters:
   - clang-16
 
 schedules:
-- cron: "30 18 * * *"
-  displayName: Daily 6:30 PM UTC build
+- cron: "45 18 * * *"
+  displayName: Daily 6:45 PM UTC build
   branches:
     include:
-    - 9.7
+    - trunk
 
 trigger: none
 
@@ -79,7 +79,13 @@ pr:
   drafts: false
   branches:
     include:
+<<<<<<< HEAD
     - '*'
+||||||| 4f42c81c62f
+    - '9.7'
+=======
+    - trunk
+>>>>>>> percona/ps/release-26.10.0-1
   paths:
     exclude:
     - doc
@@ -101,8 +107,8 @@ jobs:
     fetchDepth: 32
 
   - script: |
-      git fetch origin 9.7
-      CHANGED_FILES=$(git diff --name-only --relative --diff-filter AMR origin/9.7 -- . | tr '\n' ' ')
+      git fetch origin trunk
+      CHANGED_FILES=$(git diff --name-only --relative --diff-filter AMR origin/trunk -- . | tr '\n' ' ')
 
       if [ -z "${CHANGED_FILES}" ]; then
           echo --- No changed files
@@ -164,7 +170,7 @@ jobs:
     CCACHE_CPP2: 1
     CCACHE_MAXSIZE: 4G
     OS_NAME: $(Agent.OS)
-    PARENT_BRANCH: 9.7
+    PARENT_BRANCH: trunk
     BUILD_PARAMS_TYPE: normal
 
   # Two tiers of coverage:

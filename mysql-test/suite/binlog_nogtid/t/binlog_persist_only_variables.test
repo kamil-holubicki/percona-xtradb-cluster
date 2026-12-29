@@ -94,7 +94,13 @@ INSERT INTO aliases(name) VALUES
 # 4. wsrep_replicate_myisam
 # 5. wsrep_restart_replica
 --echo
+<<<<<<< HEAD
 --let $expected = 117
+||||||| 4f42c81c62f
+--let $expected = 112
+=======
+--let $expected = 116
+>>>>>>> percona/ps/release-26.10.0-1
 --let $assert_text = Expect $expected variables in the table.
 --let $assert_cond = [SELECT COUNT(*) as count FROM rplvars, count, 1] = $expected
 --source include/assert.inc
@@ -135,7 +141,13 @@ while ( $varid <= $countvars )
 # 4. wsrep_replicate_myisam
 # 5. wsrep_applier_FK_checks
 --echo
+<<<<<<< HEAD
 --let $expected = 104
+||||||| 4f42c81c62f
+--let $expected = 99
+=======
+--let $expected = 103
+>>>>>>> percona/ps/release-26.10.0-1
 --let $assert_text = Expect $expected persisted variables in persisted_variables table.
 --let $assert_cond = [SELECT COUNT(*) as count FROM performance_schema.persisted_variables, count, 1] = $expected
 --source include/assert.inc

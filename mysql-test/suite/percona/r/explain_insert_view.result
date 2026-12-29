@@ -11,22 +11,30 @@ EXPLAIN
 -> Insert into t1
     -> Rows fetched before execution
 
+Warnings:
+Note	1003	insert into `test`.`t1` (`test`.`t1`.`a`,`test`.`t1`.`b`) values (1,'x')
 EXPLAIN FORMAT=TREE INSERT INTO v1 (a, b) SELECT a, b FROM t2;
 EXPLAIN
 -> Insert into t1
     -> Table scan on t2  (rows=1)
 
+Warnings:
+Note	1003	insert into `test`.`t1` (`test`.`t1`.`a`,`test`.`t1`.`b`) /* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b` from `test`.`t2`
 EXPLAIN FORMAT=TREE INSERT INTO v1 (a, b) SELECT a, b FROM t2
 ON DUPLICATE KEY UPDATE b = t2.b;
 EXPLAIN
 -> Insert into t1
     -> Table scan on t2  (rows=1)
 
+Warnings:
+Note	1003	insert into `test`.`t1` (`test`.`t1`.`a`,`test`.`t1`.`b`) /* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b` from `test`.`t2` on duplicate key update `test`.`t1`.`b` = `test`.`t2`.`b`
 EXPLAIN FORMAT=TREE REPLACE INTO v1 (a, b) SELECT a, b FROM t2;
 EXPLAIN
 -> Replace into t1
     -> Table scan on t2  (rows=1)
 
+Warnings:
+Note	1003	replace into `test`.`t1` (`test`.`t1`.`a`,`test`.`t1`.`b`) /* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b` from `test`.`t2`
 # The table of the DML node is the base table of the view.
 SET @saved_explain_json_format_version = @@explain_json_format_version;
 SET explain_json_format_version = 2;

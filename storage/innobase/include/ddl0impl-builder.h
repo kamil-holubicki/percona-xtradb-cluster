@@ -214,7 +214,7 @@ struct Builder {
   @param[in] file_buffer        Write the buffer contents to disk.
   @return DB_SUCCESS or error code. */
   [[nodiscard]] dberr_t append(ddl::file_t &file, IO_buffer file_buffer,
-                               void *crypt_buffer, uint32_t space_id) noexcept;
+                               byte *crypt_buffer, uint32_t space_id) noexcept;
 
   /** @return the path for temporary files. */
   const char *tmpdir() const noexcept { return m_tmpdir; }
@@ -297,9 +297,8 @@ struct Builder {
   [[nodiscard]] dberr_t create_merge_sort_tasks() noexcept;
 
   /** Flush all dirty pages, apply the row log and write the redo log record.
-  @param[in] apply_log apply the row log
-  @return DB_SUCCESS or error code. */
-  dberr_t finalize(bool apply_log) noexcept;
+  @param[in] apply_log apply the row log */
+  void finalize(bool apply_log) noexcept;
 
   /** Convert the field data from compact to redundant format.
   @param[in]    clust_index           Clustered index being built
@@ -577,6 +576,11 @@ struct Merge_cursor : public Load_cursor {
 
   /** @return the number of active readers. */
   [[nodiscard]] size_t size() const noexcept { return m_pq.size(); }
+
+  /** @return the underlying index being merged, if available. */
+  [[nodiscard]] const dict_index_t *index() const noexcept {
+    return m_builder != nullptr ? m_builder->index() : nullptr;
+  }
 
   /** @return the number of rows read from the files. */
   [[nodiscard]] uint64_t get_n_rows() const noexcept;

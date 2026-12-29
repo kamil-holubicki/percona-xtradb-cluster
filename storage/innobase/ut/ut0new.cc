@@ -55,6 +55,7 @@ PSI_memory_key mem_key_dict_stats_bg_recalc_pool_t;
 PSI_memory_key mem_key_dict_stats_index_map_t;
 PSI_memory_key mem_key_dict_stats_n_diff_on_level;
 PSI_memory_key mem_key_fil_space_t;
+PSI_memory_key mem_key_mtr_t;
 PSI_memory_key mem_key_lock_sys;
 PSI_memory_key mem_key_other;
 PSI_memory_key mem_key_partitioning;
@@ -97,6 +98,8 @@ static PSI_memory_info pfs_info[] = {
     {&mem_key_dict_stats_n_diff_on_level, "dict_stats_n_diff_on_level", 0, 0,
      PSI_DOCUMENT_ME},
     {&mem_key_fil_space_t, "fil_space_t", 0, 0, PSI_DOCUMENT_ME},
+    {&mem_key_mtr_t, "mtr_t", 0, 0,
+     "Used for temporary buffer during a very large mtr commit"},
     {&mem_key_lock_sys, "lock_sys", 0, 0, PSI_DOCUMENT_ME},
     {&mem_key_other, "other", 0, 0, PSI_DOCUMENT_ME},
     {&mem_key_partitioning, "partitioning", 0, 0, PSI_DOCUMENT_ME},
@@ -116,8 +119,6 @@ PSI_memory_info pfs_info_auto[n_auto];
 
 #endif /* UNIV_PFS_MEMORY */
 
-/** Setup the internal objects needed for ut::new_withkey() to operate.
-This must be called before the first call to ut::new_withkey(). */
 void ut_new_boot() {
 #ifdef UNIV_PFS_MEMORY
   for (size_t i = 0; i < n_auto; i++) {
