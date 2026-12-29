@@ -113,24 +113,16 @@ MACRO(GET_PACKAGE_FILE_NAME Var)
     SET(PRODUCT_TAG)
   ENDIF()
 
-<<<<<<< HEAD
   IF(WITH_WSREP)
     IF(NOT WSREP_VERSION)
       MESSAGE(FATAL_ERROR "Variable WSREP_VERSION must be set")
     ENDIF()
     SET(package_name "percona-xtradb-cluster${PRODUCT_TAG}-${MYSQL_PACKAGE_VERSION_WITH_EXTRA}-${SYSTEM_NAME_AND_PROCESSOR}")
-  ELSE()
-    SET(package_name "percona-server${PRODUCT_TAG}-${MYSQL_PACKAGE_VERSION_WITH_EXTRA}-${SYSTEM_NAME_AND_PROCESSOR}")
-  ENDIF()
-||||||| 4f42c81c62f
-  SET(package_name "percona-server${PRODUCT_TAG}-${MYSQL_PACKAGE_VERSION_WITH_EXTRA}-${SYSTEM_NAME_AND_PROCESSOR}")
-=======
-  IF(WITH_NDB)
+  ELSEIF(WITH_NDB)
     SET(package_name "mysql${PRODUCT_TAG}-${MYSQL_PACKAGE_VERSION_WITH_EXTRA}-${SYSTEM_NAME_AND_PROCESSOR}")
   ELSE()
     SET(package_name "percona-server${PRODUCT_TAG}-${MYSQL_PACKAGE_VERSION_WITH_EXTRA}-${SYSTEM_NAME_AND_PROCESSOR}")
   ENDIF()
->>>>>>> percona/ps/release-26.10.0-1
 
   MESSAGE(STATUS "Packaging as: ${package_name}")
 

@@ -180,16 +180,12 @@
 #endif
 #include "scope_guard.h"
 
-<<<<<<< HEAD
+#include "sql/changestreams/apply/service/csa_service.h"
+
 #ifdef WITH_WSREP
 #include "sql/wsrep_async_monitor.h"
 #endif /* WITH_WSREP */
 
-||||||| 4f42c81c62f
-=======
-#include "sql/changestreams/apply/service/csa_service.h"
-
->>>>>>> percona/ps/release-26.10.0-1
 struct mysql_cond_t;
 struct mysql_mutex_t;
 

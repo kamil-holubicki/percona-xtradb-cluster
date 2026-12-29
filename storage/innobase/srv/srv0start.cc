@@ -132,20 +132,10 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "ut0dbg.h"
 #include "ut0new.h"
 
-<<<<<<< HEAD
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h"
 #endif /* WITH_WSREP */
 
-/** fil_space_t::flags for hard-coded tablespaces */
-extern uint32_t predefined_flags;
-
-||||||| 4f42c81c62f
-/** fil_space_t::flags for hard-coded tablespaces */
-extern uint32_t predefined_flags;
-
-=======
->>>>>>> percona/ps/release-26.10.0-1
 /** true if a raw partition is in use */
 bool srv_start_raw_disk_in_use = false;
 

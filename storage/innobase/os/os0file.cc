@@ -5712,17 +5712,11 @@ Requests a synchronous write operation.
 @param[in]      n               number of bytes to read
 @return DB_SUCCESS if request was successful */
 dberr_t os_file_write_func(IORequest &type, const char *name, os_file_t file,
-<<<<<<< HEAD
-                           const void *buf, os_offset_t offset, ulint n) {
+                           const byte *buf, os_offset_t offset, ulint n) {
 #ifdef WITH_WSREP
   WAIT_ALLOW_WRITES();
 #endif /* WITH_WSREP */
 
-||||||| 4f42c81c62f
-                           const void *buf, os_offset_t offset, ulint n) {
-=======
-                           const byte *buf, os_offset_t offset, ulint n) {
->>>>>>> percona/ps/release-26.10.0-1
   ut_ad(type.validate());
   ut_ad(type.is_write());
 

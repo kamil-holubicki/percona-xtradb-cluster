@@ -26,13 +26,7 @@ VARIABLE_NAME LIKE '%applier%') AND
 (VARIABLE_NAME NOT LIKE 'innodb%')
 ORDER BY VARIABLE_NAME;
 
-<<<<<<< HEAD
-include/assert.inc [Expect 117 variables in the table.]
-||||||| 4f42c81c62f
-include/assert.inc [Expect 112 variables in the table.]
-=======
-include/assert.inc [Expect 116 variables in the table.]
->>>>>>> percona/ps/release-26.10.0-1
+include/assert.inc [Expect 121 variables in the table.]
 
 # Test SET PERSIST
 SET PERSIST binlog_cache_size = @@GLOBAL.binlog_cache_size;
@@ -254,32 +248,16 @@ SET PERSIST wsrep_applier_UK_checks = @@GLOBAL.wsrep_applier_UK_checks;
 SET PERSIST wsrep_replicate_myisam = @@GLOBAL.wsrep_replicate_myisam;
 SET PERSIST wsrep_restart_replica = @@GLOBAL.wsrep_restart_replica;
 
-<<<<<<< HEAD
-include/assert.inc [Expect 92 persisted variables in persisted_variables table.]
-||||||| 4f42c81c62f
-include/assert.inc [Expect 87 persisted variables in persisted_variables table.]
-=======
-include/assert.inc [Expect 91 persisted variables in persisted_variables table.]
->>>>>>> percona/ps/release-26.10.0-1
+include/assert.inc [Expect 96 persisted variables in persisted_variables table.]
 
 ############################################################
 # 2. Restart server, it must preserve the persisted variable
 #    settings. Verify persisted configuration.
 # restart
 
-<<<<<<< HEAD
-include/assert.inc [Expect 92 persisted variables in persisted_variables table.']
-include/assert.inc [Expect 92 persisted variables shown as PERSISTED in variables_info table.']
-include/assert.inc [Expect 92 persisted variables with matching persisted and global values.]
-||||||| 4f42c81c62f
-include/assert.inc [Expect 87 persisted variables in persisted_variables table.']
-include/assert.inc [Expect 87 persisted variables shown as PERSISTED in variables_info table.']
-include/assert.inc [Expect 87 persisted variables with matching persisted and global values.]
-=======
-include/assert.inc [Expect 91 persisted variables in persisted_variables table.']
-include/assert.inc [Expect 91 persisted variables shown as PERSISTED in variables_info table.']
-include/assert.inc [Expect 91 persisted variables with matching persisted and global values.]
->>>>>>> percona/ps/release-26.10.0-1
+include/assert.inc [Expect 96 persisted variables in persisted_variables table.']
+include/assert.inc [Expect 96 persisted variables shown as PERSISTED in variables_info table.']
+include/assert.inc [Expect 96 persisted variables with matching persisted and global values.]
 
 ############################################################
 # 3. Test RESET PERSIST IF EXISTS. Verify persisted variable

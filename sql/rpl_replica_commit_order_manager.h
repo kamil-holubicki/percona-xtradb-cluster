@@ -237,18 +237,11 @@ class Commit_order_manager {
 
     @return false if the worker is ready to commit, true if not.
    */
-<<<<<<< HEAD
-  bool wait_on_graph(Slave_worker *worker);
+  bool wait_on_graph(Parallel_worker_context *worker);
 
 #ifdef WITH_WSREP
  private:
 #endif /* WITH_WSREP */
-||||||| 4f42c81c62f
-  bool wait_on_graph(Slave_worker *worker);
-=======
-  bool wait_on_graph(Parallel_worker_context *worker);
-
->>>>>>> percona/ps/release-26.10.0-1
   /**
     Wait for its turn to commit or unregister.
 

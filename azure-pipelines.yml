@@ -79,13 +79,7 @@ pr:
   drafts: false
   branches:
     include:
-<<<<<<< HEAD
     - '*'
-||||||| 4f42c81c62f
-    - '9.7'
-=======
-    - trunk
->>>>>>> percona/ps/release-26.10.0-1
   paths:
     exclude:
     - doc
