@@ -752,7 +752,7 @@ static void *sst_joiner_thread(void *a) {
     unireg_abort(1);
   }
 
-  thd->thread_stack = (char *)&thd;
+  thd->capture_stack_base(reinterpret_cast<const void *>(&thd));
   thd->security_context()->skip_grants();
   thd->system_thread = SYSTEM_THREAD_BACKGROUND;
   thd->real_id = pthread_self();

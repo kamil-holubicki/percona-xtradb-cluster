@@ -939,7 +939,7 @@ void process::terminate() {
 
 thd::thd(bool won) : ptr(new THD) {
   if (ptr) {
-    ptr->thread_stack = (char *)(&ptr);
+    ptr->capture_stack_base(reinterpret_cast<const void *>(&ptr));
     wsrep_assign_from_threadvars(ptr);
     wsrep_store_threadvars(ptr);
     ptr->variables.option_bits &= ~OPTION_BIN_LOG;  // disable binlog

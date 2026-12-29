@@ -12764,7 +12764,8 @@ extern "C" void *start_wsrep_THD(void *arg) {
 
   thd = new THD(false, true);        // note that contructor of THD uses DBUG_ !
                                      // (not enablin plugins, is applier)
-  thd->thread_stack = (char *)&thd;  // remember where our stack is
+  // remember where our stack is
+  thd->capture_stack_base(reinterpret_cast<const void *>(&thd));
 
   if (init_wsrep_thread(thd)) {
     WSREP_WARN("Failed during wsrep thread initialization");

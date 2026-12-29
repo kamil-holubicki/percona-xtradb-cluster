@@ -1012,7 +1012,11 @@ int Wsrep_schema::replay_transaction(
 
   THD thd;
   thd.set_new_thread_id();
-  thd.thread_stack = (orig_thd ? orig_thd->thread_stack : (char *)&thd);
+  if (orig_thd) {
+    thd.set_stack_base(orig_thd->stack_base());
+  } else {
+    thd.capture_stack_base(reinterpret_cast<const void *>(&thd));
+  }
   wsrep_assign_from_threadvars(&thd);
 
   Wsrep_schema_impl::wsrep_off wsrep_off(&thd);
@@ -1123,8 +1127,12 @@ int Wsrep_schema::recover_sr_transactions(THD *orig_thd) {
   DBUG_ENTER("Wsrep_schema::recover_sr_transactions");
   THD storage_thd(false, true);
   storage_thd.set_new_thread_id();
-  storage_thd.thread_stack =
-      (orig_thd ? orig_thd->thread_stack : (char *)&storage_thd);
+  if (orig_thd) {
+    storage_thd.set_stack_base(orig_thd->stack_base());
+  } else {
+    storage_thd.capture_stack_base(
+        reinterpret_cast<const void *>(&storage_thd));
+  }
   wsrep_assign_from_threadvars(&storage_thd);
 
   TABLE *frag_table = 0;

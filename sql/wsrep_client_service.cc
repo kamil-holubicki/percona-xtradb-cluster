@@ -282,7 +282,7 @@ enum wsrep::provider::status Wsrep_client_service::replay() {
     original THD state during replication event applying.
    */
   THD *replayer_thd = new THD(true, true);
-  replayer_thd->thread_stack = m_thd->thread_stack;
+  replayer_thd->set_stack_base(m_thd->stack_base());
   replayer_thd->real_id = pthread_self();
   replayer_thd->set_time();
   replayer_thd->set_command(COM_SLEEP);

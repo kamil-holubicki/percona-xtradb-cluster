@@ -40,6 +40,12 @@
 #include "plugin/x/generated/mysqlx_version.h"
 #include "plugin/x/src/interface/client.h"
 #include "plugin/x/src/variables/system_variables_defaults.h"
+#ifdef WITH_WSREP
+// sql_class.h pulls in the wsrep-lib logger, which declares log_error(),
+// log_warning(), log_info() and log_debug(). It has to be seen before
+// xpl_log.h defines macros of the same names.
+#include "sql/sql_class.h"
+#endif /* WITH_WSREP */
 #include "plugin/x/src/xpl_log.h"
 #include "sql/sql_class.h"
 #include "violite.h"

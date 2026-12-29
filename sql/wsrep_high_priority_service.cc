@@ -595,7 +595,7 @@ void Wsrep_high_priority_service::switch_execution_context(
   DBUG_TRACE;
   Wsrep_high_priority_service &orig_hps =
       static_cast<Wsrep_high_priority_service &>(orig_high_priority_service);
-  m_thd->thread_stack = orig_hps.m_thd->thread_stack;
+  m_thd->set_stack_base(orig_hps.m_thd->stack_base());
 }
 
 void Wsrep_high_priority_service::adopt_apply_error(

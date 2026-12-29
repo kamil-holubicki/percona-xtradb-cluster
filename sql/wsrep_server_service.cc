@@ -41,8 +41,8 @@
 #include "sql_class.h"   /* system variables */
 #include "transaction.h" /* trans_xxx */
 
-static void init_service_thd(THD *thd, const char *thread_stack) {
-  thd->thread_stack = thread_stack;
+static void init_service_thd(THD *thd, const char *stack_base) {
+  thd->set_stack_base(stack_base);
   thd->real_id = pthread_self();
   // thd->prior_thr_create_utime= thd->start_utime=
   // microsecond_interval_timer();
@@ -59,7 +59,7 @@ wsrep::storage_service *Wsrep_server_service::storage_service(
       static_cast<Wsrep_client_service &>(client_service);
   THD *thd = new THD(false, true);
   thd->set_new_thread_id();
-  init_service_thd(thd, cs.m_thd->thread_stack);
+  init_service_thd(thd, cs.m_thd->stack_base());
   WSREP_DEBUG("Created storage service with thread id %u", thd->thread_id());
   /* Use variables from the current thd attached to client_service.
      This is because we need to be able to BF abort storage access
@@ -74,7 +74,7 @@ wsrep::storage_service *Wsrep_server_service::storage_service(
       static_cast<Wsrep_high_priority_service &>(high_priority_service);
   THD *thd = new THD(false, true);
   thd->set_new_thread_id();
-  init_service_thd(thd, hps.m_thd->thread_stack);
+  init_service_thd(thd, hps.m_thd->stack_base());
   WSREP_DEBUG("Created high priority storage service with thread id %u",
               thd->thread_id());
   wsrep_assign_from_threadvars(thd);
@@ -104,7 +104,7 @@ Wsrep_applier_service *wsrep_create_streaming_applier(THD *orig_thd,
   Wsrep_applier_service *ret = 0;
   if (!wsrep_create_threadvars() && (thd = new THD(false, true))) {
     thd->set_new_thread_id();
-    init_service_thd(thd, orig_thd->thread_stack);
+    init_service_thd(thd, orig_thd->stack_base());
     wsrep_assign_from_threadvars(thd);
     WSREP_DEBUG(
         "Created streaming applier service in %s context with "
