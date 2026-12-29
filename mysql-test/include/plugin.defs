@@ -91,6 +91,11 @@ libtest_sql_stmt                        plugin_output_directory  no TEST_SQL_STM
 libtest_sql_sleep_is_connected          plugin_output_directory  no TEST_SQL_SLEEP_IS_CONNECTED
 libtest_sql_reset_connection            plugin_output_directory  no TEST_SQL_RESET_CONNECTION
 connection_control                      plugin_output_directory  no CONNECTION_CONTROL_PLUGIN    connection_control
+
+# WebAuthn authentication plug-in
+authentication_webauthn                 plugin_output_directory  no WEBAUTHN_AUTHENTICATION_PLUGIN authentication_webauthn
+authentication_webauthn_client          plugin_output_directory  no WEBAUTHN_CLIENT_PLUGIN         authentication_webauthn_client
+
 # Test component
 component_example_component1    plugin_output_directory  no  EXAMPLE_COMPONENT_1
 component_example_component2    plugin_output_directory  no  EXAMPLE_COMPONENT_2
@@ -156,6 +161,7 @@ component_reference_cache      plugin_output_directory  no  REFERENCE_CACHE_COMP
 
 # keyring file component
 component_keyring_file          plugin_output_directory  yes  KEYRING_FILE_COMPONENT component_keyring_file
+component_percona_keyring_encrypted_file          plugin_output_directory  yes  PERCONA_KEYRING_ENCRYPTED_FILE_COMPONENT component_percona_keyring_encrypted_file
 component_keyring_kmip          plugin_output_directory  yes  KEYRING_KMIP_COMPONENT component_keyring_kmip
 component_keyring_kms           plugin_output_directory  yes  KEYRING_KMS_COMPONENT  component_keyring_kms
 
@@ -247,3 +253,11 @@ component_encryption_udf            plugin_output_directory  no  ENCRYPTION_UDF_
 component_masking_functions         plugin_output_directory  no  MASKING_FUNCTIONS_COMPONENT
 component_percona_udf               plugin_output_directory  no  PERCONA_UDF_COMPONENT
 component_js_lang                   plugin_output_directory  no  JS_LANG_COMPONENT
+auth_openid_connect                 plugin_output_directory  no  AUTH_OIDC             auth_openid_connect
+
+# Thread Pool Plugin
+thread_pool                      plugin_output_directory  no ONLY_THREADPOOL_PLUGIN   thread_pool
+thread_pool                      plugin_output_directory  no THREADPOOL_PLUGIN        thread_pool,TP_THREAD_STATE,TP_THREAD_GROUP_STATE,TP_THREAD_GROUP_STATS
+thread_pool                      plugin_output_directory  no TP_THREAD_GROUP_STATE_PLUGIN TP_THREAD_GROUP_STATE
+thread_pool                      plugin_output_directory  no TP_THREAD_STATE_PLUGIN       TP_THREAD_STATE
+thread_pool                      plugin_output_directory  no TP_THREAD_TWO_PLUGIN         TP_THREAD_GROUP_STATS,TP_THREAD_STATE

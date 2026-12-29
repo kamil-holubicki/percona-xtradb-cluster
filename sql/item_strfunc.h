@@ -51,6 +51,7 @@
 #include "sql/sql_const.h"
 #include "sql_string.h"
 #include "template_utils.h"  // pointer_cast
+#include "vector-common/vector_constants.h"
 
 #include <openssl/evp.h>
 
@@ -1269,7 +1270,7 @@ class Item_func_uncompressed_length final : public Item_int_func {
   bool resolve_type(THD *thd) override {
     if (param_type_is_default(thd, 0, 1)) return true;
     if (reject_vector_args()) return true;
-    max_length = 10;
+    max_length = MY_INT32_NUM_DECIMAL_DIGITS;
     return false;
   }
   longlong val_int() override;
@@ -1308,6 +1309,44 @@ class Item_func_from_vector final : public Item_str_ascii_func {
   bool resolve_type(THD *thd) override;
   const char *func_name() const override { return "from_vector"; }
   String *val_str_ascii(String *str) override;
+};
+
+class Item_func_vector_distance final : public Item_real_func {
+  using Metric = vector_constants::Metric;
+  Metric m_metric{Metric::kEuclidean};
+
+ public:
+  Item_func_vector_distance(const POS &pos, Item *a, Item *b, Item *c)
+      : Item_real_func(pos, a, b, c) {}
+  bool do_itemize(Parse_context *pc, Item **res) override;
+  bool resolve_type(THD *thd) override;
+  const char *func_name() const override { return "distance"; }
+  enum Functype functype() const override { return VECTOR_DISTANCE_FUNC; }
+  double val_real() override;
+
+  /**
+    Check if ORDER BY clause using this DISTANCE() call can be handled by
+    a vector index.
+
+    @param index_metric The metric of the vector index.
+
+    @return true if a vector index has the same or equivalent metric as
+            this DISTANCE() call, false otherwise.
+
+    EUCLIDEAN and EUCLIDEAN_SQUARED are served by an euclidean index.
+    COSINE requires a cosine index.
+  */
+  bool vector_index_is_metric_compatible(Metric index_metric) const {
+    switch (index_metric) {
+      case Metric::kEuclidean:
+        return m_metric == Metric::kEuclidean ||
+               m_metric == Metric::kEuclideanSquared;
+      case Metric::kCosine:
+        return m_metric == Metric::kCosine;
+      default:
+        return false;
+    }
+  }
 };
 
 class Item_func_uncompress final : public Item_str_func {

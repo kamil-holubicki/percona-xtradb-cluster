@@ -164,6 +164,8 @@ ENDIF()
 # PAM build Handling
 OPTION(WITH_PAM "Build with Percona PAM plugin" OFF)
 
+OPTION(WITH_AUTH_OPENID_CONNECT "Build with Percona OpenID Connect authentication plugin" ON)
+
 # We choose to provide WITH_DEBUG as alias to standard CMAKE_BUILD_TYPE=Debug
 # which turns out to be not trivial, as this involves synchronization 
 # between CMAKE_BUILD_TYPE and WITH_DEBUG. Besides, we have to deal with cases
@@ -954,7 +956,7 @@ OPTION(WITH_AUTHENTICATION_KERBEROS
   "Report error if the Kerberos authentication plugin cannot be built."
   ${WITH_AUTHENTICATION_KERBEROS_DEFAULT})
 
-IF(WITH_INTERNAL AND (NOT SOLARIS))
+IF(NOT SOLARIS)
   SET(WITH_AUTHENTICATION_WEBAUTHN_DEFAULT ON)
 ELSE()
   SET(WITH_AUTHENTICATION_WEBAUTHN_DEFAULT OFF)
@@ -2613,6 +2615,10 @@ CONFIGURE_FILE(${CMAKE_SOURCE_DIR}/sql/sql_builtin.cc.in
 
 # depends on mysql_version.h to exist
 IF(NOT WITHOUT_SERVER AND WITH_ROUTER)
+  MESSAGE(WARNING
+    "MySQL Router packages for this MySQL release line are discontinued. "
+    "Build and/or use the latest MySQL Router release instead. "
+    "For source builds, use the trunk branch.")
   ADD_SUBDIRECTORY(router)
 ELSE()
   # Define harness_net_ts target and public include directories.

@@ -3309,6 +3309,10 @@ bool Query_block::convert_subquery_to_semijoin(
       add_ftfunc_list(subq_query_block->ftfunc_list))
     return true; /* purecov: inspected */
 
+  if (subq_query_block->vector_func_list->elements &&
+      add_vector_func_list(subq_query_block->vector_func_list))
+    return true;
+
   if (do_aj)
     has_aj_nests = true;
   else
@@ -3575,6 +3579,11 @@ bool Query_block::merge_derived(THD *thd, Table_ref *derived_table) {
   if (derived_query_block->ftfunc_list->elements &&
       add_ftfunc_list(derived_query_block->ftfunc_list))
     return true; /* purecov: inspected */
+
+  // Add any vector distance functions from derived table into outer query
+  if (derived_query_block->vector_func_list->elements &&
+      add_vector_func_list(derived_query_block->vector_func_list))
+    return true;
 
   /*
     The "laterality" of this nest is not interesting anymore; it was
@@ -3963,6 +3972,16 @@ bool Query_block::add_ftfunc_list(List<Item_func_match> *ftfuncs) {
   List_iterator_fast<Item_func_match> li(*ftfuncs);
   while ((ifm = li++)) {
     if (ftfunc_list->push_back(ifm)) return true; /* purecov: inspected */
+  }
+  return false;
+}
+
+bool Query_block::add_vector_func_list(
+    List<Item_func_vector_distance> *vfuncs) {
+  Item_func_vector_distance *vf;
+  List_iterator_fast<Item_func_vector_distance> li(*vfuncs);
+  while ((vf = li++)) {
+    if (vector_func_list->push_back(vf)) return true;
   }
   return false;
 }
@@ -5616,14 +5635,14 @@ bool Query_block::transform_table_subquery_to_join_with_derived(
 
   // Locate place of this subquery (SELECT list or WHERE clause):
   Item **root = nullptr;
-  size_t root_field_no = 0;
+  size_t root_field_index = 0;
 
   for (size_t i = 0; i < fields.size(); i++) {
     root = &fields[i];
     if (!(*root)->hidden && (*root)->has_subquery() &&
         (*root)->walk(&Item::contains_item, enum_walk::PREFIX,
                       pointer_cast<uchar *>(&subq_pred))) {
-      root_field_no = i;
+      root_field_index = i;
       break;
     }
     root = nullptr;
@@ -5640,7 +5659,7 @@ bool Query_block::transform_table_subquery_to_join_with_derived(
 
   if (root != &m_where_cond) {
     for (size_t i = 0; i < fields.size(); i++) {
-      if (i > root_field_no && fields[i]->has_wf() &&
+      if (i > root_field_index && fields[i]->has_wf() &&
           fields[i]->has_subquery()) {
         /*
           There is an anomaly in fields which make it impossible to transform
@@ -6344,8 +6363,14 @@ bool Query_block::transform_table_subquery_to_join_with_derived(
   if (replace_subcondition(thd, root, subq_pred, condition, false)) return true;
 
   if (root != &m_where_cond) {
-    if (base_ref_items[root_field_no] != *root) {
-      base_ref_items[root_field_no] = *root;
+    // root_field_index indexes 'fields' (hidden items first), but
+    // base_ref_items is laid out visible-first (see
+    // Query_block::add_hidden_item()).
+    const size_t hidden_field_count = CountHiddenFields(fields);
+    assert(root_field_index >= hidden_field_count);
+    const size_t base_ref_items_index = root_field_index - hidden_field_count;
+    if (base_ref_items[base_ref_items_index] != *root) {
+      base_ref_items[base_ref_items_index] = *root;
     }
     if (is_grouped()) {
       replace_order_item(group_list.first, old_expr,
@@ -6614,6 +6639,7 @@ bool Query_block::replace_item_in_expression(Item **expr, bool was_hidden,
       Item_field *f = down_cast<Item_field *>(new_item);
       Item_field *cpy = new (parent_lex->thd->mem_root) Item_field(f->field);
       if (cpy == nullptr) return true;
+      cpy->increment_ref_count();
       *expr = cpy;
     }
 

@@ -21,12 +21,16 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
 
+#include <algorithm>
 #include <cassert>
+#include <cstring>
+#include <memory>
 #include <sstream>
 
 #include <mysql/components/services/log_builtins.h>
 #include <mysql/components/services/mysql_timestamp.h>
 #include <mysql/service_rpl_transaction_write_set.h>
+#include <mysql/status_var.h>
 #include "mutex_lock.h"
 #include "my_dbug.h"
 #include "my_inttypes.h"
@@ -59,6 +63,7 @@
 #include "plugin/group_replication/include/thread/mysql_thread.h"
 #include "plugin/group_replication/include/udf/udf_registration.h"
 #include "plugin/group_replication/include/udf/udf_utils.h"
+#include "scope_guard.h"
 #include "string_with_len.h"
 
 #ifndef NDEBUG
@@ -76,9 +81,6 @@ static struct plugin_local_variables lv;
   Plugin options variables that are only accessible inside plugin.cc.
 */
 static struct plugin_options_variables ov;
-
-/* Flow Control Status variables that are only accessible inside plugin.cc */
-static struct group_replication_fc_stats fc_stats;
 
 /*
   Log service log_bi and log_bs are extern variables.
@@ -229,6 +231,15 @@ void set_auto_increment_handler_values();
 
 static void check_deprecated_variables() {
   MYSQL_THD thd = lv.plugin_is_auto_starting_on_install ? nullptr : current_thd;
+  if (static_cast<enum_transport_protocol>(ov.communication_stack_var) !=
+      MYSQL_PROTOCOL) {
+    push_deprecated_warn(thd, "group_replication_communication_stack=XCOM",
+                         "group_replication_communication_stack=MYSQL");
+  }
+  if (ov.ip_allowlist_var != nullptr &&
+      strcmp(ov.ip_allowlist_var, "AUTOMATIC")) {
+    push_deprecated_warn_no_replacement(thd, "group_replication_ip_allowlist");
+  }
   if (ov.view_change_uuid_var != nullptr &&
       strcmp(ov.view_change_uuid_var, "AUTOMATIC")) {
     push_deprecated_warn_no_replacement(thd,
@@ -309,6 +320,10 @@ bool is_view_change_log_event_required() {
 }
 
 bool get_plugin_is_stopping() { return lv.plugin_is_stopping; }
+
+bool get_plugin_is_being_uninstalled() {
+  return lv.plugin_is_being_uninstalled;
+}
 
 bool get_wait_on_engine_initialization() {
   return lv.wait_on_engine_initialization;
@@ -414,24 +429,24 @@ uint get_auto_evict_timeout() { return ov.auto_evict_timeout; }
  * @param fd      File descriptor of the connections
  * @param ssl_ctx SSL data of the connection
  *
- * @return int Returns 1 in case of any error. 0 otherwise.
+ * @return the result of handing the connection to Group Replication
  */
 
-int handle_group_replication_incoming_connection(THD *thd, int fd,
-                                                 SSL *ssl_ctx) {
-  auto *new_connection = new Network_connection(fd, ssl_ctx);
+Gr_incoming_connection_status handle_group_replication_incoming_connection(
+    THD *thd, int fd, SSL *ssl_ctx) {
+  auto new_connection = std::make_unique<Network_connection>(fd, ssl_ctx);
   new_connection->has_error = false;
-  int error_return = 1;
 
-  if (auto mysql_provider = gcs_module->get_mysql_network_provider();
-      mysql_provider) {
-    mysql_provider->set_new_connection(thd, new_connection);
-    error_return = 0;
-  } else {
-    delete new_connection;
-  }
+  auto *mysql_provider = gcs_module->get_mysql_network_provider();
+  if (mysql_provider == nullptr) return Gr_incoming_connection_status::ERROR;
 
-  return error_return;
+  const auto result =
+      mysql_provider->set_new_connection(thd, new_connection.get());
+
+  if (result == Gr_incoming_connection_status::ACCEPTED)
+    new_connection.release();
+
+  return result;
 }
 
 /**
@@ -2400,6 +2415,21 @@ int plugin_group_replication_deinit(void *p) {
     lv.auto_increment_handler = nullptr;
   }
 
+  /*
+    The call unregister_udfs(), with implicit
+    wait_for_references = false, is made during plugin
+    deinitialization and serves as an idempotent cleanup operation.
+    For a normal UNINSTALL PLUGIN operation, the uninstall check
+    has already called unregister_udfs(true), while the plugin
+    state is still valid, and waited until every UDF reference was
+    released.
+
+    Waiting at this point would be too late because deinitialization
+    has already destroyed some plugin state that an active UDF might
+    access. Consequently, synchronization belongs in the uninstall
+    check, while this deinitialization call only attempts
+    non-blocking cleanup for any remaining registrations.
+  */
   unregister_udfs();
   sql_service_interface_deinit();
   mysql_thread_handler_finalize();
@@ -2475,6 +2505,32 @@ static int plugin_group_replication_check_uninstall(void *) {
              "Please uninstall the component"
              " 'component_group_replication_flow_control_stats'"
              " and then UNINSTALL PLUGIN group_replication.");
+    return 1;
+  }
+
+  /*
+    Prevent new UDF executions while outstanding references are released.
+    Two flags are needed because they have different semantics:
+    * plugin_is_stopping is checked by regular GR UDFs, which must not
+      start while GR is stopping.
+    * plugin_is_being_uninstalled is checked by member-action UDFs. Those
+      UDFs must remain usable after a normal STOP GROUP_REPLICATION, but
+      must not start during plugin uninstall.
+  */
+  bool const was_stopping = lv.plugin_is_stopping.exchange(true);
+  bool const was_being_uninstalled =
+      lv.plugin_is_being_uninstalled.exchange(true);
+
+  /*
+    Plugin deinitialization errors do not prevent the shared object from being
+    unloaded. Unregister the UDF callbacks while the module is still loaded,
+    and wait until any outstanding UDF references are released.
+    If the unregistration fails, the plugin deinitialization will also fail,
+    thus revert back the flags to their prior state.
+  */
+  if (unregister_udfs(true)) {
+    lv.plugin_is_stopping = was_stopping;
+    lv.plugin_is_being_uninstalled = was_being_uninstalled;
     return 1;
   }
 
@@ -2839,6 +2895,17 @@ int build_gcs_parameters(Gcs_interface_parameters &gcs_module_parameters) {
   */
   gcs_module_parameters.add_parameter("communication_debug_path",
                                       mysql_real_data_home);
+
+  /*
+    Maximum size, in bytes, of the GCS debug trace file before it is
+    automatically rotated. 0 disables size-based rotation. Read once here,
+    at Group Replication start -- like communication_debug_file/_path above.
+
+    @note changing this sysvar takes effect at the next Group Replication start
+  */
+  gcs_module_parameters.add_parameter(
+      "communication_debug_max_file_size",
+      std::to_string(ov.communication_debug_max_file_size_var));
 
   sv.deinit();
   return result;
@@ -3627,6 +3694,8 @@ static int check_ip_allowlist_preconditions(MYSQL_THD thd, SYS_VAR *var,
   char buff[IP_ALLOWLIST_STR_BUFFER_LENGTH];
   const char *str;
   int length = sizeof(buff);
+
+  push_deprecated_warn_no_replacement(thd, "group_replication_ip_allowlist");
 
   Checkable_rwlock::Guard g(*lv.plugin_running_lock,
                             Checkable_rwlock::TRY_READ_LOCK);
@@ -5018,6 +5087,21 @@ static MYSQL_SYSVAR_STR(
     "GCS_DEBUG_NONE"                   /* default */
 );
 
+static MYSQL_SYSVAR_ULONG(
+    communication_debug_max_file_size,                     /* name */
+    ov.communication_debug_max_file_size_var,              /* var */
+    PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_PERSIST_AS_READ_ONLY, /* optional var */
+    "Maximum size, in bytes, of the GCS debug trace file (GCS_DEBUG_TRACE) "
+    "before it is automatically rotated. 0 disables size-based rotation. "
+    "Takes effect at the next Group Replication start.",
+    nullptr,                                   /* check func. */
+    nullptr,                                   /* update func. */
+    DEFAULT_COMMUNICATION_DEBUG_MAX_FILE_SIZE, /* default */
+    MIN_COMMUNICATION_DEBUG_MAX_FILE_SIZE,     /* min */
+    MAX_COMMUNICATION_DEBUG_MAX_FILE_SIZE,     /* max */
+    0                                          /* block */
+);
+
 static MYSQL_SYSVAR_ENUM(exit_state_action,        /* name */
                          ov.exit_state_action_var, /* var */
                          PLUGIN_VAR_OPCMDARG |
@@ -5393,6 +5477,17 @@ static MYSQL_SYSVAR_STR(
     nullptr,                /* update func*/
     "AUTOMATIC");           /* default*/
 
+static void update_communication_stack(MYSQL_THD thd, SYS_VAR *, void *var_ptr,
+                                       const void *save_ptr) {
+  const ulong val = *static_cast<const long *>(save_ptr);
+  *static_cast<ulong *>(var_ptr) = val;
+
+  if (static_cast<enum_transport_protocol>(val) == XCOM_PROTOCOL) {
+    push_deprecated_warn(thd, "group_replication_communication_stack=XCOM",
+                         "group_replication_communication_stack=MYSQL");
+  }
+}
+
 static MYSQL_SYSVAR_ENUM(
     communication_stack,                                   /* name */
     ov.communication_stack_var,                            /* var */
@@ -5401,7 +5496,7 @@ static MYSQL_SYSVAR_ENUM(
     "use : Legacy XCom or MySQL.This option only takes effect after a group "
     "replication restart. Default: XCom",
     nullptr,                                 /* check func. */
-    nullptr,                                 /* update func. */
+    update_communication_stack,              /* update func. */
     XCOM_PROTOCOL,                           /* default */
     &ov.communication_stack_values_typelib_t /* type lib */
 );
@@ -5516,6 +5611,7 @@ static SYS_VAR *group_replication_system_vars[] = {
     MYSQL_SYSVAR(flow_control_applier_threshold),
     MYSQL_SYSVAR(transaction_size_limit),
     MYSQL_SYSVAR(communication_debug_options),
+    MYSQL_SYSVAR(communication_debug_max_file_size),
     MYSQL_SYSVAR(exit_state_action),
     MYSQL_SYSVAR(autorejoin_tries),
     MYSQL_SYSVAR(unreachable_majority_timeout),
@@ -5547,37 +5643,102 @@ static SYS_VAR *group_replication_system_vars[] = {
     nullptr,
 };
 
-#define DEF_GR_FC_STATUS_VAR_PTR(name, ptr, option) \
-  { name, (char *)ptr, option, SHOW_SCOPE_GLOBAL }
+/*
+  Flow Control status variables.
+
+  Each variable is a SHOW_FUNC which copies its value into the buffer
+  provided by the caller. The values are std::string, which must not be
+  exposed as SHOW_CHAR_PTR: that type expects a 'char *' at the given
+  address, and the layout of std::string is implementation defined (with
+  libc++ a short string is stored inline, so its characters were read as a
+  pointer). Each variable takes its own snapshot of the stats, so within one
+  SHOW STATUS the three values may come from slightly different moments.
+  They are kept in a static SHOW_ARRAY, rather than a single SHOW_FUNC
+  returning a SHOW_ARRAY, so that they can also be looked up by name
+  (get_recursive_status_var()).
+
+  `applier_module` may be destroyed concurrently by START/STOP
+  GROUP_REPLICATION or by an auto-rejoin attempt, so it is accessed under
+  `plugin_running_lock` and `plugin_applier_module_initialize_terminate_mutex`.
+  Both are only try-locked, and empty values are returned while either is
+  held by someone else:
+  - START/STOP GROUP_REPLICATION hold `plugin_running_lock`, so SHOW STATUS
+    does not wait for them to complete.
+  - The caller holds LOCK_status. An auto-rejoin attempt holds
+    `plugin_applier_module_initialize_terminate_mutex` (but not
+    `plugin_running_lock`) while it waits for the applier thread to end,
+    and the ending applier thread needs LOCK_status to release its THD.
+    Waiting for the mutex here would stall both until the
+    components stop timeout.
+*/
+static group_replication_fc_stats get_gr_flow_control_stats() {
+  group_replication_fc_stats stats;
+
+  Checkable_rwlock::Guard plugin_running_guard(*lv.plugin_running_lock,
+                                               Checkable_rwlock::TRY_READ_LOCK);
+  if (!plugin_running_guard.is_rdlocked()) return stats;
+
+  if (mysql_mutex_trylock(
+          &lv.plugin_applier_module_initialize_terminate_mutex) != 0)
+    return stats;
+  auto unlock_guard = create_scope_guard([] {
+    mysql_mutex_unlock(&lv.plugin_applier_module_initialize_terminate_mutex);
+  });
+
+  if (!lv.plugin_is_stopping && applier_module != nullptr &&
+      plugin_is_group_replication_running()) {
+    applier_module->get_flow_control_stats(stats);
+  }
+  return stats;
+}
+
+static void set_gr_flow_control_string_status_var(SHOW_VAR *var, char *buff,
+                                                  const std::string &value) {
+  const size_t len =
+      std::min(value.size(), static_cast<size_t>(SHOW_VAR_FUNC_BUFF_SIZE - 1));
+  memcpy(buff, value.data(), len);
+  buff[len] = '\0';
+
+  var->type = SHOW_CHAR;
+  var->value = buff;
+}
+
+static int show_gr_flow_control_active(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  set_gr_flow_control_string_status_var(var, buff,
+                                        get_gr_flow_control_stats().active);
+  return 0;
+}
+
+static int show_gr_flow_control_threshold_nodes(MYSQL_THD, SHOW_VAR *var,
+                                                char *buff) {
+  set_gr_flow_control_string_status_var(var, buff,
+                                        get_gr_flow_control_stats().nodes);
+  return 0;
+}
+
+static int show_gr_flow_control_throttle_quota(MYSQL_THD, SHOW_VAR *var,
+                                               char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = get_gr_flow_control_stats().quota;
+  return 0;
+}
 
 static SHOW_VAR gr_flow_control_status_variables[] = {
-    DEF_GR_FC_STATUS_VAR_PTR("active", &fc_stats.active, SHOW_CHAR_PTR),
-    DEF_GR_FC_STATUS_VAR_PTR("threshold_nodes", &fc_stats.nodes, SHOW_CHAR_PTR),
-    DEF_GR_FC_STATUS_VAR_PTR("throttle_quota", &fc_stats.quota, SHOW_LONGLONG),
+    {"active", reinterpret_cast<char *>(&show_gr_flow_control_active),
+     SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"threshold_nodes",
+     reinterpret_cast<char *>(&show_gr_flow_control_threshold_nodes), SHOW_FUNC,
+     SHOW_SCOPE_GLOBAL},
+    {"throttle_quota",
+     reinterpret_cast<char *>(&show_gr_flow_control_throttle_quota), SHOW_FUNC,
+     SHOW_SCOPE_GLOBAL},
     // end of the array marker
-    {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
-
-static void update_gr_flow_control_status_vars(THD *, SHOW_VAR *, char *) {
-  if (applier_module && plugin_is_group_replication_running()) {
-    group_replication_fc_stats tmp;
-    applier_module->get_flow_control_stats(tmp);
-    fc_stats = tmp;
-  } else {
-    fc_stats.active.clear();
-    fc_stats.nodes.clear();
-    fc_stats.quota = 0;
-  }
-}
-
-static void show_flow_control_status_vars(THD *thd, SHOW_VAR *var, char *buff) {
-  update_gr_flow_control_status_vars(thd, var, buff);
-  var->type = SHOW_ARRAY;
-  var->value = reinterpret_cast<char *>(&gr_flow_control_status_variables);
-}
+    {nullptr, nullptr, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
 
 static SHOW_VAR group_replication_status_vars[] = {
     {"group_replication_flow_control",
-     reinterpret_cast<char *>(&show_flow_control_status_vars), SHOW_FUNC,
+     reinterpret_cast<char *>(&gr_flow_control_status_variables), SHOW_ARRAY,
      SHOW_SCOPE_GLOBAL},
     {"Gr_control_messages_sent_count",
      (char *)&Plugin_status_variables::get_control_messages_sent_count,

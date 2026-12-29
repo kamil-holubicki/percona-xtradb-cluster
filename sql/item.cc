@@ -1666,6 +1666,18 @@ bool Item::get_date_from_time(Date_val *date) {
   return false;
 }
 
+bool Item::get_date_from_datetime(Date_val *date, my_time_flags_t flags) {
+  Datetime_val dt;
+  if (val_datetime(&dt, flags)) {
+    assert(null_value || current_thd->is_error());
+    return true;
+  }
+  datetime_to_date(&dt);
+  *date = Date_val(dt);
+
+  return false;
+}
+
 bool Item::get_datetime_from_time(Datetime_val *dt) {
   Time_val time;
   if (val_time(&time)) {
@@ -3288,7 +3300,8 @@ const char *Item_ident::full_name() const {
 void Item_ident::print(const THD *thd, String *str, enum_query_type query_type,
                        const char *db_name_arg,
                        const char *table_name_arg) const {
-  char d_name_buff[MAX_ALIAS_NAME], t_name_buff[MAX_ALIAS_NAME];
+  StringBuffer<MAX_ALIAS_NAME> d_name_buff(files_charset_info);
+  StringBuffer<MAX_ALIAS_NAME> t_name_buff(files_charset_info);
   const char *d_name = db_name_arg;
   const char *t_name = table_name_arg;
   const char *f_name =
@@ -3298,14 +3311,26 @@ void Item_ident::print(const THD *thd, String *str, enum_query_type query_type,
       // mode '2' does not apply to aliases:
       (lower_case_table_names == 2 && !alias_name_used())) {
     if (!(query_type & QT_NO_TABLE) && table_name_arg && table_name_arg[0]) {
-      my_stpcpy(t_name_buff, table_name_arg);
-      my_casedn_str(files_charset_info, t_name_buff);
-      t_name = t_name_buff;
+      // A table alias used as a column qualifier is not length-capped at parse
+      // time. Lower-case it in a StringBuffer, which keeps the common case in
+      // its inline buffer and spills an over-long identifier to the heap
+      // instead of overflowing a fixed stack buffer.
+      if (t_name_buff.copy(table_name_arg, strlen(table_name_arg),
+                           files_charset_info)) {
+        return; /* purecov: inspected */
+      }
+      char *const buff = t_name_buff.c_ptr_safe();
+      my_casedn_str(files_charset_info, buff);
+      t_name = buff;
     }
     if (!(query_type & QT_NO_DB) && db_name_arg && db_name_arg[0]) {
-      my_stpcpy(d_name_buff, db_name_arg);
-      my_casedn_str(files_charset_info, d_name_buff);
-      d_name = d_name_buff;
+      if (d_name_buff.copy(db_name_arg, strlen(db_name_arg),
+                           files_charset_info)) {
+        return; /* purecov: inspected */
+      }
+      char *const buff = d_name_buff.c_ptr_safe();
+      my_casedn_str(files_charset_info, buff);
+      d_name = buff;
     }
   }
 
@@ -7900,16 +7925,18 @@ my_decimal *Item_json::val_decimal(my_decimal *buf) {
   return m_value->coerce_decimal(JsonCoercionWarnHandler{item_name.ptr()}, buf);
 }
 
-bool Item_json::val_date(Date_val *date, my_time_flags_t) {
+bool Item_json::val_date(Date_val *date, my_time_flags_t flags) {
+  flags |= DatetimeConversionFlags(current_thd);
   return m_value->coerce_date(JsonCoercionWarnHandler{item_name.ptr()},
                               JsonCoercionDeprecatedDefaultHandler{}, date,
-                              DatetimeConversionFlags(current_thd));
+                              flags);
 }
 
-bool Item_json::val_datetime(Datetime_val *dt, my_time_flags_t) {
+bool Item_json::val_datetime(Datetime_val *dt, my_time_flags_t flags) {
+  flags |= DatetimeConversionFlags(current_thd);
   return m_value->coerce_datetime(JsonCoercionWarnHandler{item_name.ptr()},
                                   JsonCoercionDeprecatedDefaultHandler{}, dt,
-                                  DatetimeConversionFlags(current_thd));
+                                  flags);
 }
 
 bool Item_json::val_time(Time_val *time) {
@@ -8508,6 +8535,13 @@ bool Item_field::send(Protocol *protocol, String *) {
     belongs to the SELECT part in the INSERT .. SELECT .. ON DUPLICATE KEY
     UPDATE statement.
 
+    The table being inserted into is the base table that the insert target
+    resolves to. When the target is a view, the table reference of the
+    statement is the view, which has no table of its own, so comparing with
+    it would move the columns of the insert table, and VALUES() that reads
+    the row being inserted, into the SELECT as well. With a temporary table,
+    the SELECT would then copy them before any row is inserted.
+
   @retval nullptr       if an error occurred
   @retval ref           if all conditions are met
   @retval this field    otherwise
@@ -8517,9 +8551,11 @@ Item *Item_field::update_value_transformer(uchar *select_arg) {
   Query_block *select = pointer_cast<Query_block *>(select_arg);
   assert(fixed);
 
-  assert((m_table_ref == select->context.table_list) ==
-         (field->table == select->context.table_list->table));
-  if (field->table != select->context.table_list->table &&
+  const Table_ref *const insert_table_leaf =
+      select->parent_lex->insert_table_leaf;
+  assert((m_table_ref == insert_table_leaf) ==
+         (field->table == insert_table_leaf->table));
+  if (field->table != insert_table_leaf->table &&
       type() != Item::TRIGGER_FIELD_ITEM) {
     Item **tmp = select->add_hidden_item(this);
     return new Item_ref(&select->context, tmp, db_name, table_name, field_name);
@@ -9237,6 +9273,55 @@ bool Item_view_ref::fix_fields(THD *thd, Item **reference) {
 }
 
 /**
+  Return the set of tables this view column logically depends on.
+
+  For a view/derived-table column that has been merged, the
+  underlying expression may itself be another view reference or
+  an arbitrary expression. In most cases, the dependency set is
+  simply the `used_tables()` of the referenced expression
+
+  There are two important refinements:
+
+  - If the view column (or its underlying field) is an outer
+    reference, we report OUTER_REF_TABLE_BIT so the optimizer can
+    treat it as referring to an outer query block.
+
+  - If the referenced expression is constant for the duration of
+    execution but the view/derived table is on the inner side of an
+    outer join (indicated by `first_inner_table`), the value may
+    still depend on whether the inner table has been null-complemented
+    (via `has_null_row()`). In this case we ensure the inner table’s
+    map is included, so the expression is not treated as an
+    unconditional constant during optimization.
+*/
+table_map Item_view_ref::used_tables() const {
+  // If this view column itself is an outer reference, report it as such.
+  if (depended_from != nullptr) return OUTER_REF_TABLE_BIT;
+  Item *inner_item = ref_item();
+  table_map inner_map = inner_item->used_tables();
+  // Note that we do not use const_for_execution() function so
+  // as to avoid multiple and recursive calls to used_tables, as this could
+  // create a problem when views are created using other views.
+  if (!(inner_map & ~INNER_TABLE_BIT) && first_inner_table != nullptr) {
+    if (inner_item->type() == Item::FIELD_ITEM) {
+      const Item_field *field = down_cast<const Item_field *>(inner_item);
+      // Const table elimination has converted field to a const value.
+      // Nevertheless, we cannot handle it as a true const value in other parts
+      // of the code, and thus have to report it as if it were original,
+      // ie. an outer reference or a regular table field.
+      return field->depended_from != nullptr ? OUTER_REF_TABLE_BIT
+                                             : field->m_table_ref->map();
+    }
+    // Constant value on inner side of outer join wrapped in one or more
+    // Item_view_ref levels) depends on the inner table.
+    return first_inner_table->map();
+  }
+  // In all other cases, used tables are exactly those of the underlying
+  // expression referenced by this view column.
+  return inner_map;
+}
+
+/**
   Prepare referenced outer field then call usual Item_ref::fix_fields
 
   @param thd         thread handler
@@ -9272,28 +9357,40 @@ bool Item_outer_ref::fix_fields(THD *thd, Item **reference) {
   Item *item = outer_ref;
   Item **item_ref = ref_pointer();
 
-  /*
-    TODO: this field item already might be present in the select list.
-    In this case instead of adding new field item we could use an
-    existing one. The change will lead to less operations for copying fields,
-    smaller temporary tables and less data passed through filesort.
-  */
   assert(!qualifying->base_ref_items.is_null());
   if (!found_in_select_list) {
     /*
-      Add the field item to the select list of the current select.
-      If it's needed reset each Item_ref item that refers this field with
-      a new reference taken from ref_item_array.
+      The same outer field may be resolved several times, for example when it
+      occurs repeatedly in the ORDER BY of a correlated set operation. Reuse
+      the existing reference instead of adding duplicate hidden items, which
+      could exhaust the preallocated base_ref_items array. Only the entries
+      corresponding to fields are populated at this stage.
     */
-    item_ref = qualifying->add_hidden_item(item);
-    /*
-      Now the item is in the all_fields list, which elements are used to fill
-      temporary tables created by the optimizer; thus it will be read and must
-      be marked as such. Outer references are never written to.
-    */
-    if (item->fixed) {
-      Mark_field mf(MARK_COLUMNS_READ);
-      item->walk(&Item::mark_field_in_map, enum_walk::POSTFIX, (uchar *)&mf);
+    for (size_t i = 0; i < qualifying->fields.size(); ++i) {
+      Item *const select_item = qualifying->base_ref_items[i];
+      if (select_item != nullptr && select_item->eq(item)) {
+        item_ref = &qualifying->base_ref_items[i];
+        found_in_select_list = true;
+        break;
+      }
+    }
+    if (!found_in_select_list) {
+      /*
+        Add the field item to the select list of the current query block.
+        If it's needed reset each Item_ref item that refers this field with
+        a new reference taken from ref_item_array.
+      */
+      item_ref = qualifying->add_hidden_item(item);
+      /*
+        Now the item is in the all_fields list, whose elements are used to fill
+        temporary tables created by the optimizer; thus it will be read and
+        must be marked as such. Outer references are never written to.
+      */
+      if (item->fixed) {
+        Mark_field mf(MARK_COLUMNS_READ);
+        item->walk(&Item::mark_field_in_map, enum_walk::POSTFIX,
+                   pointer_cast<uchar *>(&mf));
+      }
     }
   }
 
@@ -10804,28 +10901,28 @@ my_decimal *Item_cache_json::val_decimal(my_decimal *decimal_value) {
                            decimal_value);
 }
 
-bool Item_cache_json::val_date(Date_val *date, my_time_flags_t) {
+bool Item_cache_json::val_date(Date_val *date, my_time_flags_t flags) {
   Json_wrapper wr;
 
   if (val_json(&wr)) return true;
 
   if (null_value) return true;
 
+  flags |= DatetimeConversionFlags(current_thd);
   return wr.coerce_date(JsonCoercionWarnHandler{whence(cached_field)},
-                        JsonCoercionDeprecatedDefaultHandler{}, date,
-                        DatetimeConversionFlags(current_thd));
+                        JsonCoercionDeprecatedDefaultHandler{}, date, flags);
 }
 
-bool Item_cache_json::val_datetime(Datetime_val *dt, my_time_flags_t) {
+bool Item_cache_json::val_datetime(Datetime_val *dt, my_time_flags_t flags) {
   Json_wrapper wr;
 
   if (val_json(&wr)) return true;
 
   if (null_value) return true;
 
+  flags |= DatetimeConversionFlags(current_thd);
   return wr.coerce_datetime(JsonCoercionWarnHandler{whence(cached_field)},
-                            JsonCoercionDeprecatedDefaultHandler{}, dt,
-                            DatetimeConversionFlags(current_thd));
+                            JsonCoercionDeprecatedDefaultHandler{}, dt, flags);
 }
 
 bool Item_cache_json::val_time(Time_val *time) {

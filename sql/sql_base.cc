@@ -568,14 +568,6 @@ static TABLE_SHARE *process_found_table_share(THD *thd [[maybe_unused]],
   return share;
 }
 
-// MDL_release_locks_visitor subclass to release MDL for COLUMN_STATISTICS.
-class Release_histogram_locks : public MDL_release_locks_visitor {
- public:
-  bool release(MDL_ticket *ticket) override {
-    return ticket->get_key()->mdl_namespace() == MDL_key::COLUMN_STATISTICS;
-  }
-};
-
 /**
   Read any existing histogram statistics from the data dictionary and store a
   copy of them in the TABLE_SHARE.
@@ -657,8 +649,10 @@ static bool read_histograms(THD *thd, TABLE_SHARE *share,
     return true; /* purecov: deadcode */
 
   auto mdl_guard = create_scope_guard([&]() {
-    Release_histogram_locks histogram_mdl_releaser;
-    thd->mdl_context.release_locks(&histogram_mdl_releaser);
+    for (MDL_request *r = mdl_requests.front(); r != nullptr;
+         r = r->next_in_list) {
+      thd->mdl_context.release_lock(r->ticket);
+    }
   });
 
   // Define this AFTER the scope guard releasing locks so that locks are held
@@ -2416,6 +2410,8 @@ void drop_temporary_table(THD *thd, Table_ref *table_list) {
 
   assert(!table->query_id || table->query_id == thd->query_id);
 
+  THD_STAGE_INFO(thd, stage_dropping_table);
+
   /*
     If LOCK TABLES list is not empty and contains this table,
     unlock the table and remove the table from this list.
@@ -2423,6 +2419,7 @@ void drop_temporary_table(THD *thd, Table_ref *table_list) {
   mysql_lock_remove(thd, thd->lock, table);
   close_temporary_table(thd, table, true, true);
   table_list->table = nullptr;
+  THD_STAGE_INFO(thd, stage_after_drop);
 }
 
 /*
@@ -2462,7 +2459,6 @@ void close_temporary_table(THD *thd, TABLE *table, bool free_share,
   close_temporary(thd, table, free_share, delete_table);
 
   mysql_mutex_unlock(&thd->LOCK_temporary_tables);
-
 }
 
 /*
@@ -11110,8 +11106,8 @@ Table_node::Table_node(const TABLE *table_arg)
   }
 }
 
-inline Column_node *Table_node::get_column_node(const Field *field) const
-    noexcept {
+inline Column_node *Table_node::get_column_node(
+    const Field *field) const noexcept {
   return columns[field->field_index()];
 }
 
@@ -11166,8 +11162,8 @@ class Const_ordered_table_node final : public Or_node {
 
 Const_ordered_table_node::Const_ordered_table_node(const TABLE *table_arg)
     : table(table_arg),
-      ordered_table_node(new (*THR_MALLOC) Table_node(table)),
-      const_table_node(new (*THR_MALLOC) Table_node(table)) {
+      ordered_table_node(new(*THR_MALLOC) Table_node(table)),
+      const_table_node(new(*THR_MALLOC) Table_node(table)) {
   add_successor(ordered_table_node);
   add_successor(const_table_node);
 }
@@ -11311,7 +11307,7 @@ void Join_node::add_const_equi_columns(Item *cond) {
   if (is_cond_or(cond)) return;
   if (is_cond_and(cond)) {
     const List<Item> *args = ((const Item_cond *)cond)->argument_list();
-    List_iterator<Item> it(*const_cast<List<Item>*>(args));
+    List_iterator<Item> it(*const_cast<List<Item> *>(args));
     Item *c;
     while ((c = it++)) add_const_equi_columns(c);
     return;
@@ -11354,7 +11350,7 @@ void Join_node::add_const_equi_columns(Item *cond) {
       }
     } else {
       auto it = equal->get_fields().begin();
-      Item_field& first_item = *it++;
+      Item_field &first_item = *it++;
       for (; it != equal->get_fields().end(); ++it) {
         add_equi_column(first_item.field, it->field);
       }

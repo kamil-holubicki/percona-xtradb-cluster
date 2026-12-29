@@ -291,11 +291,11 @@ QUICK_RANGE::QUICK_RANGE(MEM_ROOT *mem_root, const uchar *min_key_arg,
       max_keypart_map(max_keypart_map_arg) {
   min_key = mem_root->ArrayAlloc<uchar>(min_length_arg + 1);
   max_key = mem_root->ArrayAlloc<uchar>(max_length_arg + 1);
-  if (min_key != nullptr) {
-    memcpy(min_key, min_key_arg, min_length_arg + 1);
+  if (min_key != nullptr && min_length_arg != 0) {
+    memcpy(min_key, min_key_arg, min_length_arg);
   }
-  if (max_key != nullptr) {
-    memcpy(max_key, max_key_arg, max_length_arg + 1);
+  if (max_key != nullptr && max_length_arg != 0) {
+    memcpy(max_key, max_key_arg, max_length_arg);
   }
 }
 
@@ -355,6 +355,11 @@ bool setup_range_optimizer_param(THD *thd, MEM_ROOT *return_mem_root,
       if (key_info->flags & HA_FULLTEXT) {
         trace_idx_details.add("usable", false).add_alnum("cause", "fulltext");
         continue;  // ToDo: ft-keys in non-ft ranges, if possible   SerG
+      }
+
+      if (key_info->flags & HA_VECTOR) {
+        trace_idx_details.add("usable", false).add_alnum("cause", "vector");
+        continue;
       }
 
       trace_idx_details.add("usable", true);
@@ -1028,6 +1033,7 @@ static AccessPath *get_best_disjunct_quick(
     bool all_scans_rors = true;
     bool imerge_too_expensive = false;
     AccessPath **cur_child = range_scans;
+    uint num_scans = 0;
     for (auto tree_it = imerge->trees.begin(); tree_it != imerge->trees.end();
          ++tree_it, cur_child++) {
       DBUG_EXECUTE("info",
@@ -1072,10 +1078,23 @@ static AccessPath *get_best_disjunct_quick(
       trace_idx
           .add_utf8("index_to_merge", table->key_info[child_param.index].name)
           .add("cumulated_cost", imerge_cost);
+      num_scans++;
     }
 
     // Note: to_merge trace object is closed here
     to_merge.end();
+
+    if (num_scans < n_child_scans) {
+      // At least one disjunct in the OR expression could not be represented
+      // as an index-merge-capable range scan (eg. due to DESC key parts).
+      // Using index merge in this case would ignore part of the condition
+      // and may yield incorrect results, so reject index merge for this
+      // disjunction entirely.
+      trace_best_disjunct.add("chosen", false)
+          .add_alnum("cause",
+                     "not all disjuncts are candidates for index merge");
+      return nullptr;
+    }
 
     trace_best_disjunct.add("cost_of_reading_ranges", imerge_cost);
     if (imerge_too_expensive || (((imerge_cost > read_cost) ||

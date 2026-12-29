@@ -1962,6 +1962,20 @@ int MYSQL_BIN_LOG::gtid_end_transaction(THD *thd) {
   if (thd->owned_gtid.sidno > 0) {
     assert(thd->variables.gtid_next.type == ASSIGNED_GTID);
 
+    DBUG_EXECUTE_IF(
+        "rpl_gtid_table_sync_flush_privileges_gtid_end_transaction", {
+          if (thd->slave_thread && thd->lex->sql_command == SQLCOM_FLUSH &&
+              (thd->lex->type & REFRESH_GRANT)) {
+            const char wait_for_test[] = "now WAIT_FOR gtid_flush_arm";
+            const char wait_to_continue[] =
+                "now SIGNAL gtid_flush_hit WAIT_FOR gtid_flush_go";
+            assert(opt_debug_sync_timeout > 0);
+            assert(!debug_sync_set_action(thd, STRING_WITH_LEN(wait_for_test)));
+            assert(
+                !debug_sync_set_action(thd, STRING_WITH_LEN(wait_to_continue)));
+          }
+        });
+
     if (!opt_bin_log || (thd->slave_thread && !opt_log_replica_updates)) {
       /*
         If the binary log is disabled for this thread (either by
@@ -5867,7 +5881,6 @@ done:
   DBUG_RETURN(error);
 }
 
-
 /**
   Purge old logs so that we have a total size lower than binlog_space_limit.
 
@@ -7977,8 +7990,12 @@ TC_LOG::enum_result MYSQL_BIN_LOG::commit(THD *thd, bool all) {
     /*
       Mark the flag m_is_binlogged to true only after we are done
       with checking all the error cases.
+      The before-GTID action for XA PREPARE may change XID_STATE from
+      XA_IDLE to XA_PREPARED before we reach this point. Use the value
+      computed before commit processing started instead of re-checking the
+      current state.
     */
-    if (is_loggable_xa_prepare(thd)) {
+    if (skip_commit) {
       thd->get_transaction()->xid_state()->set_binlogged();
       /*
         Inform hook listeners that a XA PREPARE did commit, that
@@ -8130,8 +8147,12 @@ int MYSQL_BIN_LOG::process_flush_stage_queue(my_off_t *total_bytes_var,
   DBUG_EXECUTE_IF("crash_after_flush_engine_log", DBUG_SUICIDE(););
   CONDITIONAL_SYNC_POINT_FOR_TIMESTAMP("before_write_binlog");
   assign_automatic_gtids_to_flush_group(first_seen);
-  /* Flush thread caches to binary log. */
+  // Flush thread caches to binary log.
   for (THD *head = first_seen; head; head = head->next_to_commit) {
+    // signal_done() owns the final transition to false. After the special
+    // commit-order/binlog leader handoff, binlog queue members must still be
+    // pending before they enter the remaining group commit stages.
+    assert(head->tx_commit_pending);
     Thd_backup_and_restore switch_thd(current_thd, head);
     const auto [error, flushed_bytes] = flush_thread_caches(head);
     total_bytes += flushed_bytes;
@@ -8224,7 +8245,6 @@ void MYSQL_BIN_LOG::process_commit_stage_queue(THD *thd, THD *first) {
   for (THD *head = first; head; head = head->next_to_commit) {
     Thd_backup_and_restore switch_thd(thd, head);
     auto all = head->get_transaction()->m_flags.real_commit;
-    // Mark transaction as prepared in TC, if applicable
     trx_coordinator::set_prepared_in_tc_in_engines(head, all);
     /*
       Decrement the prepared XID counter after storage engine commit.
@@ -8287,6 +8307,11 @@ bool MYSQL_BIN_LOG::change_stage(THD *thd [[maybe_unused]],
   */
   if (!Commit_stage_manager::get_instance().enroll_for(
           stage, queue, leave_mutex, enter_mutex)) {
+    // enroll_for() returns false when this THD became a follower and was
+    // signaled by the stage leader. Callers interpret this as "my transaction
+    // was processed by the leader" and leave ordered_commit() through
+    // finish_commit().
+    assert(!thd->tx_commit_pending);
     assert(!thd_get_cache_mngr(thd)->dbug_any_finalized());
     return true;
   }
@@ -8383,7 +8408,7 @@ int MYSQL_BIN_LOG::finish_commit(THD *thd) {
   assert(thd->commit_error != THD::CE_COMMIT_ERROR);
   ::finish_transaction_in_engines(thd, all, false);
 
-  // If the ordered commit didn't updated the GTIDs for this thd yet
+  // If the ordered commit didn't update the GTIDs for this thd yet
   // at process_commit_stage_queue (i.e. --binlog-order-commits=0)
   // the thd still has the ownership of a GTID and we must handle it.
   if (!thd->owned_gtid_is_empty()) {
@@ -8394,8 +8419,9 @@ int MYSQL_BIN_LOG::finish_commit(THD *thd) {
   }
 
   // If not yet done, mark transaction as prepared in TC, if applicable and
-  // unfence the rotation of the binary log
-  if (thd->get_transaction()->m_flags.xid_written) {
+  // unfence the rotation of the binary log.
+  const bool has_xid_written = thd->get_transaction()->m_flags.xid_written;
+  if (has_xid_written) {
     trx_coordinator::set_prepared_in_tc_in_engines(thd, all);
     dec_prep_xids(thd);
   }

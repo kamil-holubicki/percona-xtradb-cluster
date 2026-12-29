@@ -46,7 +46,7 @@
 #include "mysqlrouter/classic_protocol_session_track.h"
 #include "mysqlrouter/classic_protocol_state.h"
 #include "mysqlrouter/connection_pool.h"
-#include "processor.h"
+#include "processors/base/processor.h"
 #include "sql_exec_context.h"
 #include "trace_span.h"
 #include "tracer.h"
@@ -515,7 +515,8 @@ class MysqlRoutingClassicConnectionBase
   Tracer tracer_{false};
 
   std::string get_routing_source() const override {
-    return destination_->route_name();
+    // Failed initial connections have no routing source.
+    return destination_ ? destination_->route_name() : std::string{};
   }
 
   void set_routing_source(std::string name) override {

@@ -1697,6 +1697,18 @@ bool Item_sum_bit::add_bits(const String *s1, ulonglong b1) {
     assert(s1 != nullptr);
     s1_c_p = pointer_cast<const uchar *>(s1->ptr());
     buff_length = s1->length();
+    /*
+      m_digit_cnt was sized at resolve time, from a fabricated length if the
+      argument was still untyped then. Reject a longer runtime value rather
+      than update counters past the end of the array. Only the windowed
+      non-XOR case has a counter array; m_digit_cnt_card is a multiple of 8,
+      so the division avoids overflowing buff_length.
+    */
+    if (m_is_window_function && !m_is_xor &&
+        buff_length > m_digit_cnt_card / 8) {
+      my_error(ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE, MYF(0), func_name());
+      return true;
+    }
     assert(value_buff.length() > 0);
     // See if there has been a non-NULL value in this group/frame:
     const bool non_nulls = value_buff[value_buff.length() - 1];
@@ -3548,12 +3560,13 @@ void Item_sum_avg::reset_field() {
     longlong tmp;
     my_decimal value;
     my_decimal *arg_dec = args[0]->val_decimal(&value);
-    if (args[0]->null_value) {
+    if (arg_dec == nullptr) {  // NULL value or error
       value.init();
       arg_dec = &value;
       tmp = 0;
-    } else
+    } else {
       tmp = 1;
+    }
     my_decimal2binary(E_DEC_FATAL_ERROR, arg_dec, res, f_precision, f_scale);
     res += dec_bin_size;
     int8store(res, tmp);
@@ -6131,6 +6144,34 @@ bool Item_sum_json::val_json(Json_wrapper *wr) {
   return false;
 }
 
+type_conversion_status Item_sum_json::save_in_field_inner(Field *field,
+                                                          bool no_conversions) {
+  if (field->type() != MYSQL_TYPE_JSON)
+    return super::save_in_field_inner(field, no_conversions);
+
+  if (m_is_window_function) {
+    if (wf_common_init()) return set_field_to_null(field);
+    if (add()) return TYPE_ERR_BAD_VALUE;
+  }
+
+  /*
+    Field_json::store_json() serializes m_wrapper before returning and does not
+    retain or modify its DOM. The aggregate therefore keeps ownership
+    of the DOM while the field stores an independent binary value.
+  */
+  assert(!m_wrapper->empty());
+
+  if (m_json_constructor_null_clause ==
+      Json_constructor_null_clause::ABSENT_ON_NULL) {
+    null_value = false;
+  } else if (null_value) {
+    return set_field_to_null(field);
+  }
+
+  field->set_notnull();
+  return down_cast<Field_json *>(field)->store_json(m_wrapper.get());
+}
+
 double Item_sum_json::val_real() {
   if (m_is_window_function) {
     if (wf_common_init()) return 0.0;
@@ -6179,20 +6220,22 @@ my_decimal *Item_sum_json::val_decimal(my_decimal *decimal_value) {
                                    decimal_value);
 }
 
-bool Item_sum_json::val_date(Date_val *date, my_time_flags_t) {
+bool Item_sum_json::val_date(Date_val *date, my_time_flags_t flags) {
   if (null_value || m_wrapper->empty()) return true;
 
+  flags |= DatetimeConversionFlags(current_thd);
   return m_wrapper->coerce_date(JsonCoercionWarnHandler{func_name()},
                                 JsonCoercionDeprecatedDefaultHandler{}, date,
-                                DatetimeConversionFlags(current_thd));
+                                flags);
 }
 
-bool Item_sum_json::val_datetime(Datetime_val *dt, my_time_flags_t) {
+bool Item_sum_json::val_datetime(Datetime_val *dt, my_time_flags_t flags) {
   if (null_value || m_wrapper->empty()) return true;
 
+  flags |= DatetimeConversionFlags(current_thd);
   return m_wrapper->coerce_datetime(JsonCoercionWarnHandler{func_name()},
                                     JsonCoercionDeprecatedDefaultHandler{}, dt,
-                                    DatetimeConversionFlags(current_thd));
+                                    flags);
 }
 
 bool Item_sum_json::val_time(Time_val *time) {
@@ -6723,7 +6766,21 @@ void Item_rollup_sum_switcher::print(const THD *thd, String *str,
 }
 
 Field *Item_rollup_sum_switcher::create_tmp_field(bool group, TABLE *table) {
-  return master()->create_tmp_field(group, table);
+  Item_sum *const master_item = master();
+  const bool item_name_diff =
+      item_name.is_set() != master_item->item_name.is_set() ||
+      (item_name.is_set() && !item_name.eq_bin(master_item->item_name));
+
+  if (!item_name_diff) return master_item->create_tmp_field(group, table);
+
+  /*
+    The wrapper may have a derived column name alias. Use it when creating the
+    temporary table field so later references can find the field by that name.
+  */
+  Variable_scope_guard<Item_name_string> restore_name(master_item->item_name);
+  master_item->item_name = item_name;
+
+  return master_item->create_tmp_field(group, table);
 }
 
 void Item_rollup_sum_switcher::clear() {

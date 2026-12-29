@@ -98,6 +98,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "trx0purge.h"
 #include "usr0sess.h"
 #include "ut0crc32.h"
+#include "vec0arena.h"
 #endif /* !UNIV_HOTBACKUP */
 #include "ha_innodb.h"
 #include "sql/handler.h"
@@ -225,6 +226,14 @@ bool srv_use_native_aio = false;
 
 bool srv_numa_interleave = false;
 
+/** See srv0srv.h. Default off: latches are created eagerly. */
+bool srv_buf_pool_lazy_latch_init = false;
+
+/** Whether buffer pool allocations (huge and regular pages) are pre-populated
+(MAP_POPULATE and the explicit prefault step) at allocation time. Exposed as the
+innodb_buffer_pool_populate system variable. */
+bool srv_buf_pool_populate = true;
+
 #ifdef UNIV_DEBUG
 /** Force all user tables to use page compression. */
 ulong srv_debug_compress;
@@ -243,6 +252,9 @@ char *srv_log_group_home_dir = nullptr;
 
 /** Enable or disable Encrypt of REDO tablespace. */
 bool srv_redo_log_encrypt = false;
+
+/** Whether the redo block at the recovered LSN was encrypted on disk. */
+bool srv_recovered_redo_block_was_encrypted = false;
 
 ulonglong srv_redo_log_capacity, srv_redo_log_capacity_used;
 
@@ -456,6 +468,8 @@ bool srv_validate_tablespace_paths = true;
 bool srv_use_fdatasync = false;
 /** Scan depth for LRU flush batch i.e.: number of blocks scanned*/
 ulong srv_LRU_scan_depth = 1024;
+/** Whether per-pool LRU manager threads are enabled (after recovery). */
+bool srv_lru_threads_enabled = false;
 /** Whether or not to flush neighbors of a block */
 ulong srv_flush_neighbors = 1;
 /** Previously requested size. Accesses protected by memory barriers. */
@@ -624,6 +638,11 @@ this many index pages, there are 2 ways to calculate statistics:
 * quick transient stats, that are used if persistent stats for the given
   table/index are not found in the innodb database */
 unsigned long long srv_stats_transient_sample_pages = 8;
+
+/** Upper bound in bytes on the node arenas of HNSW vector index graphs,
+across all tables and indexes; 0 means no limit. */
+unsigned long long srv_hnsw_max_memory = 1ULL << 30;
+
 bool srv_stats_persistent = true;
 bool srv_stats_include_delete_marked = false;
 unsigned long long srv_stats_persistent_sample_pages = 20;
@@ -1205,6 +1224,12 @@ static void srv_init(void) {
       UT_NEW_THIS_FILE_PSI_KEY,
       ut::Count{srv_threads.m_page_cleaner_workers_n});
 
+  /* One LRU manager thread per buf_pool instance. */
+  srv_threads.m_lru_managers_n = srv_buf_pool_instances;
+
+  srv_threads.m_lru_managers = ut::new_arr_withkey<IB_thread>(
+      UT_NEW_THIS_FILE_PSI_KEY, ut::Count{srv_threads.m_lru_managers_n});
+
   srv_sys = static_cast<srv_sys_t *>(
       ut::zalloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, srv_sys_sz));
 
@@ -1324,6 +1349,18 @@ void srv_free(void) {
     }
     ut::delete_arr(srv_threads.m_page_cleaner_workers);
     srv_threads.m_page_cleaner_workers = nullptr;
+  }
+
+  if (srv_threads.m_lru_managers != nullptr) {
+    for (size_t i = 0; i < srv_threads.m_lru_managers_n; ++i) {
+      srv_threads.m_lru_managers[i] = {};
+    }
+    /* Allocated with ut::new_arr_withkey<IB_thread>(), so it must be released
+    with ut::delete_arr() (which runs the element destructors and uses the
+    matching array allocator), not ut::free(). This mirrors the
+    m_page_cleaner_workers / m_purge_workers teardown above. */
+    ut::delete_arr(srv_threads.m_lru_managers);
+    srv_threads.m_lru_managers = nullptr;
   }
 
   if (srv_threads.m_purge_workers != nullptr) {
@@ -1885,6 +1922,8 @@ void srv_export_innodb_status(void) {
     }
   }
   undo::spaces->s_unlock();
+
+  export_vars.innodb_hnsw_memory_used = Vec_arena::global_bytes();
 
   export_vars.innodb_n_merge_blocks_encrypted =
       srv_stats.n_merge_blocks_encrypted;

@@ -130,6 +130,7 @@
 #include "sql_string.h"
 #include "template_utils.h"
 #include "thr_lock.h"
+#include "vector-common/vector_constants.h"  // prohibitive_cost
 
 using std::max;
 using std::min;
@@ -2566,6 +2567,7 @@ bool create_ref_for_key(JOIN *join, JOIN_TAB *j, Key_use *org_keyuse,
 
   const uint key = org_keyuse->key;
   const bool ftkey = (org_keyuse->keypart == FT_KEYPART);
+  const bool veckey = (org_keyuse->keypart == VECTOR_KEYPART);
   THD *const thd = join->thd;
   uint keyparts, length;
   TABLE *const table = j->table();
@@ -2581,7 +2583,10 @@ bool create_ref_for_key(JOIN *join, JOIN_TAB *j, Key_use *org_keyuse,
     length = 0;
     keyparts = 1;
     ifm->get_master()->score_from_index_scan = true;
-  } else /* not ftkey */
+  } else if (veckey) {
+    length = 0;
+    keyparts = 1;
+  } else /* neither ftkey nor veckey */
     calc_length_and_keyparts(org_keyuse, j, key, used_tables, chosen_keyuses,
                              &length, &keyparts, nullptr, nullptr);
   if (thd->is_error()) {
@@ -2606,6 +2611,17 @@ bool create_ref_for_key(JOIN *join, JOIN_TAB *j, Key_use *org_keyuse,
 
     j->set_type(JT_FT);
     j->set_ft_func(down_cast<Item_func_match *>(keyuse->val));
+    memset(j->ref().key_copy, 0, sizeof(j->ref().key_copy[0]) * keyparts);
+
+    return false;
+  }
+  if (veckey) {
+    j->ref().items[0] = org_keyuse->val;
+    j->ref().cond_guards[0] = nullptr;
+
+    j->set_type(JT_VECTOR);
+    j->set_index(key);
+    j->set_vec(org_keyuse->val);
     memset(j->ref().key_copy, 0, sizeof(j->ref().key_copy[0]) * keyparts);
 
     return false;
@@ -3533,6 +3549,8 @@ bool make_join_readinfo(JOIN *join, uint no_jbuf_after) {
           table->covering_keys.set_bit(tab->ft_func()->key);
         }
         break;
+      case JT_VECTOR:
+        break;
       default:
         DBUG_PRINT("error", ("Table type %d found",
                              qep_tab->type())); /* purecov: deadcode */
@@ -3995,25 +4013,52 @@ bool check_field_is_const(Item *cond, const Item *order_item,
   }
   if (cond->type() != Item::FUNC_ITEM) return false;
   Item_func *const func = down_cast<Item_func *>(cond);
-  if (func->functype() != Item_func::EQUAL_FUNC &&
-      func->functype() != Item_func::EQ_FUNC)
-    return false;
-  Item_func_comparison *comp = down_cast<Item_func_comparison *>(func);
-  Item *left = comp->arguments()[0];
-  Item *right = comp->arguments()[1];
-  if (equal(left, order_item, order_field)) {
-    if (equality_determines_uniqueness(comp, left, right)) {
-      if (*const_item != nullptr) return right->eq(*const_item);
-      *const_item = right;
+  if (func->functype() == Item_func::EQUAL_FUNC ||
+      func->functype() == Item_func::EQ_FUNC) {
+    Item_func_comparison *comp = down_cast<Item_func_comparison *>(func);
+    Item *left = comp->arguments()[0];
+    Item *right = comp->arguments()[1];
+    Item *candidate_const = nullptr;
+
+    if (equal(left, order_item, order_field)) {
+      if (equality_determines_uniqueness(comp, left, right))
+        candidate_const = right;
+    } else if (equal(right, order_item, order_field)) {
+      if (equality_determines_uniqueness(comp, right, left))
+        candidate_const = left;
+    }
+
+    if (candidate_const != nullptr) {
+      if (*const_item != nullptr) {
+        // "f = const OR f IS NULL" is not a single constant. NULL constants
+        // are compatible with IS NULL, e.g. "f <=> NULL OR f IS NULL".
+        if (is_function_of_type(*const_item, Item_func::ISNULL_FUNC)) {
+          if (candidate_const->type() == Item::NULL_ITEM) return true;
+          return false;
+        }
+        return candidate_const->eq(*const_item);
+      }
+      *const_item = candidate_const;
       return true;
     }
-  } else if (equal(right, order_item, order_field)) {
-    if (equality_determines_uniqueness(comp, right, left)) {
-      if (*const_item != nullptr) return left->eq(*const_item);
-      *const_item = left;
+  } else if (func->functype() == Item_func::ISNULL_FUNC) {
+    const Item *arg = func->arguments()[0];
+    if (!equal(arg, order_item, order_field)) return false;
+    // "field IS NULL" determines a unique constant value for the field.
+    // Record the IS NULL function itself as a sentinel to keep OR-level
+    // consistency checks simple.
+    if (*const_item == nullptr) {
+      *const_item = cond;
       return true;
     }
+    // const_item may already hold Item_null from prior constant folding;
+    // treat it as compatible with IS NULL.
+    if ((*const_item)->type() == Item::NULL_ITEM) return true;
+    if (is_function_of_type(*const_item, Item_func::ISNULL_FUNC))
+      return equal(down_cast<const Item_func *>(*const_item)->arguments()[0],
+                   order_item, order_field);
   }
+
   return false;
 }
 
@@ -5285,6 +5330,31 @@ bool test_if_cheaper_ordering(const JOIN_TAB *tab, ORDER_with_src *order,
     int direction = 0;
     uint used_key_parts;
     bool skip_quick;
+
+    if ((table->key_info[nr].flags & HA_VECTOR) != 0 && tab != nullptr &&
+        usable_keys.is_set(nr)) {
+      bool has_vector_key_use = false;
+      for (const Key_use *ku = tab->keyuse();
+           ku != nullptr && ku->table_ref == tab->table_ref; ++ku) {
+        if (ku->key == static_cast<uint>(nr) && ku->keypart == VECTOR_KEYPART) {
+          has_vector_key_use = true;
+          break;
+        }
+      }
+
+      if (has_vector_key_use && order->src == ESC_ORDER_BY &&
+          !tab->join()->select_distinct && select_limit < table_records) {
+        best_key = nr;
+        best_key_parts = 1;
+        if (saved_best_key_parts != nullptr) *saved_best_key_parts = 1;
+        best_key_direction = 1;
+        best_records = static_cast<ha_rows>(select_limit);
+        best_read_time = vector_constants::prohibitive_cost;
+        best_select_limit = select_limit;
+        is_best_covering = false;
+      }
+      continue;
+    }
 
     if (usable_keys.is_set(nr) &&
         (direction = test_if_order_by_key(order, table, nr, &used_key_parts,

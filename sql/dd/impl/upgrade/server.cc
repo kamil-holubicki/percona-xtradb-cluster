@@ -31,9 +31,15 @@
 #include <sstream>
 #include <string>
 
+#include "mysql/components/services/bits/psi_bits.h"
+#include "mysql/my_loglevel.h"
+#include "mysqld_error.h"
 #include "server.h"
 #include "sql/dd/types/abstract_table.h"
 #include "sql/dd/upgrade/server.h"
+#include "sql/dd_table_share.h"
+#include "sql/mysqld.h"  // server_version_with_update
+#include "sql/table.h"
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -66,11 +72,8 @@
 #include "sql/dd/impl/bootstrap/bootstrap_ctx.h"  // dd::DD_bootstrap_ctx
 #include "sql/dd/impl/bootstrap/bootstrapper.h"
 #include "sql/dd/impl/tables/dd_properties.h"  // dd::tables::DD_properties
-#include "sql/dd/impl/tables/events.h"         // create_key_by_schema_id
-#include "sql/dd/impl/tables/routines.h"       // create_key_by_schema_id
-#include "sql/dd/impl/tables/tables.h"         // create_key_by_schema_id
 #include "sql/dd/impl/utils.h"                 // dd::end_transaction
-#include "sql/dd/types/routine.h"              // dd::Table
+#include "sql/dd/types/routine.h"              // dd::Routine
 #include "sql/dd/types/table.h"                // dd::Table
 #include "sql/dd/types/tablespace.h"
 #include "sql/dd_sp.h"      // prepare_sp_chistics_from_dd_routine
@@ -105,6 +108,15 @@ TYPELIB check_table_fun_mode_typelib = {
 
 namespace dd {
 namespace upgrade {
+[[nodiscard("Error handling")]] bool mock_open_to_check_def(
+    THD *thd, const char *sn, const char *tn, const dd::Table &table);
+
+// Map from schema id to schema name
+using Schema_name_index = std::unordered_map<dd::Object_id, dd::String_type>;
+[[nodiscard("Error handling")]] bool check_all_abstract_tables(
+    THD *thd, const Schema_name_index &sni,
+    const std::set<dd::String_type> *shared_spaces,
+    Upgrade_error_counter *error_count);
 
 /***************************************************************************
  * Bootstrap_error_handler implementation
@@ -239,8 +251,9 @@ Upgrade_error_counter Upgrade_error_counter::operator++(int) {
 namespace {
 
 static std::vector<uint> ignored_errors{
-    ER_DUP_FIELDNAME, ER_DUP_KEYNAME, ER_BAD_FIELD_ERROR,
-    ER_COL_COUNT_DOESNT_MATCH_PLEASE_UPDATE_V2, ER_DUP_ENTRY, ER_NO_SUCH_TABLE};
+    ER_DUP_FIELDNAME,   ER_DUP_KEYNAME,
+    ER_BAD_FIELD_ERROR, ER_COL_COUNT_DOESNT_MATCH_PLEASE_UPDATE_V2,
+    ER_DUP_ENTRY,       ER_NO_SUCH_TABLE};
 
 template <typename T>
 class Server_option_guard {
@@ -539,6 +552,28 @@ static bool upgrade_firewall_procedures(THD *thd) {
 }
 
 /**
+ * Check whether the legacy mysql_firewall plugin is installed.
+ *
+ * The firewall component exposes component-scoped system variables. Presence of
+ * the legacy mysql_firewall_database variable is used to decide whether the
+ * legacy plugin stored procedure upgrade path should run.
+ */
+static bool is_firewall_plugin_installed(THD *thd) {
+  LEX_STRING firewall_schema_name = {nullptr, 0};
+  Ed_connection conn(thd);
+
+  lex_string_strmake(thd->mem_root, &firewall_schema_name,
+                     STRING_WITH_LEN("SELECT @@mysql_firewall_database"));
+
+  if (conn.execute_direct(firewall_schema_name)) {
+    thd->clear_error();
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * This function will switch to the schema which is pointed by the
  * mysql-firewall-database variable by executing USE.
  *
@@ -605,7 +640,8 @@ static bool upgrade_firewall(THD *thd) {
   }
 
   // upgrade the procedures
-  if (has_old_firewall_tables || has_new_firewall_tables) {
+  if ((has_old_firewall_tables || has_new_firewall_tables) &&
+      is_firewall_plugin_installed(thd)) {
     error = switch_to_firewall_schema(thd, fw_schema) ||
             upgrade_firewall_procedures(thd);
 
@@ -683,6 +719,40 @@ bool fix_mysql_tables(THD *thd) {
   if (upgrade_firewall(thd)) return true;
 
   LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_MYSQL_TABLES);
+
+  {
+    // Temporarily grant access to reading dd tables
+    auto revoke_dd_access_guard =
+        create_scope_guard([&, save = thd->parsing_system_view]() {
+          thd->parsing_system_view = save;
+        });
+    thd->parsing_system_view = true;
+
+    // During initialize the mysql shared tablespace is
+    // known to not be encrypted, so the value of @is_mysql_encrypted is
+    // hard-coded to 'N'.
+    // During upgrade it is possible that the mysql shared tablespace has
+    // been encrypted so we need to query mysql.tablespaces for
+    // this information.
+    // When creating a table in a shared tablespace it is necessary to
+    // specify the ENCRYPTION attribute so that it matches that of the
+    // shared tablespace. The default value is taken from the schema and
+    // this may not match that of the shared tablespace so all create statements
+    // must specify the ENCRYPTION attribute explicitly. I_S.innodb_tablespaces
+    // is not used here since that doesn't scale when there are many
+    // tablespaces).
+    // The magic number 8192 == FSP_FLAGS_MASK_ENCRYPTION, but the header
+    // defining this constant cannot be included here.
+    const char *is_mysql_encrypted_query =
+        "set @is_mysql_encrypted = "
+        "(SELECT (IF((GET_DD_TABLESPACE_PRIVATE_DATA(se_private_data, "
+        "'flags') & 8192) <> 0, 'Y', 'N')) "
+        "FROM mysql.tablespaces WHERE name = 'mysql')";
+    if (ignore_error_and_execute(thd, is_mysql_encrypted_query)) {
+      return true;
+    }
+  }  // End of dd table access
+
   const char **query_ptr;
   for (query_ptr = &mysql_fix_privilege_tables[0]; *query_ptr != nullptr;
        query_ptr++)
@@ -780,6 +850,18 @@ class Sql_fun_error_handler : public Internal_error_handler {
   }
 };
 
+namespace {
+/**
+   Releases resources and removes references to mem_root so that
+   this can be cleared.
+ */
+void reset_thd(THD *thd) {
+  if (thd->lex != nullptr) thd->lex->destroy();
+  thd->end_statement();
+  thd->cleanup_after_query();
+}
+}  // namespace
+
 /**
   Check table definitions for SQL functions.
 
@@ -797,188 +879,183 @@ class Sql_fun_error_handler : public Internal_error_handler {
   is preferable to not being aware of breakage.
 
   @param  thd          The THD to use.
-  @param  schema       The schema whose tables to examine.
-  @param  error_count  Count of errors (total for all check functions).
+  @param  sn           The schema name whose tables to examine.
+  @param  table        Table dd object from scan
+  @param  error_count  Count of errors (total for all check functions)
+
   @return false        True if too many errors were detected, false otherwise.
 */
-static bool check_table_funs(THD *thd, std::unique_ptr<Schema> &schema,
-                             Upgrade_error_counter *error_count) {
-  uint sql_fun_errors = 0;
-
-  // Function called on each table to validate it.
-  auto process_cf_table = [&](std::unique_ptr<dd::Table> &table) {
-    // Skip non-InnoDB tables as their search engine may not be available yet.
-    if (my_strcasecmp(system_charset_info, table->engine().c_str(), "InnoDB"))
-      return false;
-
-    // Are SQL functions used in table def (defaults, virtual columns, etc.)?
-    if (dd::uses_functions(table.get(), schema->name().c_str())) {
-      Open_table_context ot_ctx(
-          thd, MYSQL_OPEN_GET_NEW_TABLE | MYSQL_OPEN_NO_NEW_TABLE_IN_SE);
-
-      char db_name[NAME_LEN + 1];
-      char table_name[NAME_LEN + 1];
-      my_stpncpy(db_name, schema->name().c_str(), NAME_LEN);
-      my_stpncpy(table_name, table->name().c_str(), NAME_LEN);
-
-      if (lower_case_table_names > 1) {
-        my_casedn_str(system_charset_info, db_name);
-        my_casedn_str(system_charset_info, table_name);
-      }
-
-      Table_ref tr(db_name, table_name, TL_READ);
-
-      // Did trying to open this table throw any new errors?
-      uint old_errors = sql_fun_errors;
-      open_table(thd, &tr, &ot_ctx);
-
-      // Did we catch any errors that would have prevented open_table()?
-      if (sql_fun_errors > old_errors) {
-        // Log that the table has problems.
-        LogErr(WARNING_LEVEL, ER_CHECK_TABLE_FUNCTIONS, schema->name().c_str(),
-               table->name().c_str());
-
-        // Create a detailed description of the table.
-        dd::String_type debug_info;
-        dd::uses_functions(table.get(), schema->name().c_str(), &debug_info);
-        LogErr(WARNING_LEVEL, ER_CHECK_TABLE_FUNCTIONS_DETAIL,
-               debug_info.c_str());
-
-        // increase global error count
-        if (opt_check_table_funs == CHECK_TABLE_FUN_ABORT) (*error_count)++;
-      }
-    }
-
-    return error_count->has_too_many_errors();
-  };
-
-  // Skip pfs.
-  if (0 == schema->name().compare("performance_schema")) return false;
+[[nodiscard("Error handling")]] bool check_single_table_funs(
+    THD *thd, const dd::String_type &sn, const dd::Table *table,
+    Upgrade_error_counter *error_count) {
+  // Skip non-InnoDB tables as their search engine may not be available yet.
+  if (my_strcasecmp(system_charset_info, table->engine().c_str(), "InnoDB") !=
+      0)
+    return false;
 
   // Our error handler counts errors and downgrades them to warnings.
+  uint sql_fun_errors = 0;
   Sql_fun_error_handler error_handler(&sql_fun_errors);
   thd->push_internal_handler(&error_handler);
+  auto grd = create_scope_guard([&]() { thd->pop_internal_handler(); });
 
-  std::unique_ptr<dd::Object_key> table_key(
-      dd::Table::DD_table::create_key_by_schema_id(schema->id()));
+  // Are SQL functions used in table def (defaults, virtual columns, etc.)?
+  if (dd::uses_functions(table, sn.c_str())) {
+    char db_name[NAME_LEN + 1];
+    char table_name[NAME_LEN + 1];
+    my_stpncpy(db_name, sn.c_str(), NAME_LEN);
+    my_stpncpy(table_name, table->name().c_str(), NAME_LEN);
 
-  // Iterate over tables in this schema.
-  bool res =
-      thd->dd_client()->foreach<dd::Table>(table_key.get(), process_cf_table);
+    if (lower_case_table_names > 1) {
+      my_casedn_str(system_charset_info, db_name);
+      my_casedn_str(system_charset_info, table_name);
+    }
 
-  // Clean up.
-  thd->pop_internal_handler();
+    // Did trying to open this table throw any new errors?
+    uint old_errors = sql_fun_errors;
+    std::ignore = mock_open_to_check_def(thd, db_name, table_name, *table);
+    // Did we catch any errors that would have prevented open_table()?
+    if (sql_fun_errors > old_errors) {
+      // Log that the table has problems.
+      LogErr(WARNING_LEVEL, ER_CHECK_TABLE_FUNCTIONS, sn.c_str(),
+             table->name().c_str());
 
-  return res;
+      // On higher log levels, create a detailed description of the table.
+      dd::String_type debug_info;
+      dd::uses_functions(table, sn.c_str(), &debug_info);
+      LogErr(WARNING_LEVEL, ER_CHECK_TABLE_FUNCTIONS_DETAIL,
+             debug_info.c_str());
+
+      // increase global error count
+      if (opt_check_table_funs == CHECK_TABLE_FUN_ABORT) (*error_count)++;
+    }
+  }
+
+  return error_count->has_too_many_errors();
 }
 
-static bool check_tables(THD *thd, std::unique_ptr<Schema> &schema,
-                         const std::set<dd::String_type> *shared_spaces,
-                         Upgrade_error_counter *error_count) {
-  std::unique_ptr<Object_key> table_key(
-      dd::Table::DD_table::create_key_by_schema_id(schema->id()));
+/**
+  Checks the dd information for (without opening) a single table.
 
-  auto process_table = [&](std::unique_ptr<dd::Table> &table) {
-    invalid_triggers(thd, schema->name().c_str(), *table);
+  @param thd THD
+  @param sn Schema name
+  @param table Table object
+  @param shared_spaces set of shared tablespace names
+  @param error_count error counter object
+*/
+[[nodiscard("Error handling")]] bool check_single_table(
+    THD *thd, const dd::String_type &sn, const dd::Table *table,
+    const std::set<dd::String_type> *shared_spaces,
+    Upgrade_error_counter *error_count) {
+  invalid_triggers(thd, sn.c_str(), *table);
 
-    // Check for usage of prefix key index in PARTITION BY KEY() function.
-    if (dd::prefix_key_partition_exists(
-            schema->name().c_str(), table->name().c_str(), table.get(), true))
+  // Check for usage of prefix key index in PARTITION BY KEY() function.
+  if (dd::prefix_key_partition_exists(sn.c_str(), table->name().c_str(), table,
+                                      true))
+    return true;
+
+  dd::check_non_standard_key_exists_in_fk(thd, table);
+
+  // Check for partitioned innodb tables using shared spaces.
+  if (!shared_spaces->empty() &&
+      table->partition_type() != dd::Table::PT_NONE &&
+      my_strcasecmp(system_charset_info, table->engine().c_str(), "InnoDB") ==
+          0) {
+    Tablespace_hash_set space_names(PSI_INSTRUMENT_ME);
+    if (dd::fill_table_and_parts_tablespace_names(
+            thd, sn.c_str(), table->name().c_str(), &space_names))
       return true;
 
-    dd::check_non_standard_key_exists_in_fk(thd, table.get());
-
-    // Check for partitioned innodb tables using shared spaces.
-    if (!shared_spaces->empty() &&
-        table->partition_type() != dd::Table::PT_NONE &&
-        my_strcasecmp(system_charset_info, table->engine().c_str(), "InnoDB") ==
-            0) {
-      Tablespace_hash_set space_names(PSI_INSTRUMENT_ME);
-      if (fill_table_and_parts_tablespace_names(
-              thd, schema->name().c_str(), table->name().c_str(), &space_names))
-        return true;
-
-      for (const std::string &name : space_names) {
-        if (shared_spaces->find(String_type(name.c_str())) !=
-            shared_spaces->end()) {
-          (*error_count)++;
-          LogErr(ERROR_LEVEL, ER_SHARED_TABLESPACE_USED_BY_PARTITIONED_TABLE,
-                 table->name().c_str(), name.c_str());
-        }
-      }
-    }
-
-    // Check if AUTO_INCREMENT is used with DOUBLE/FLOAT
-    for (const auto &col : *table->columns()) {
-      if (col->is_auto_increment() &&
-          (col->type() == enum_column_types::DOUBLE ||
-           col->type() == enum_column_types::FLOAT)) {
+    for (const std::string &name : space_names) {
+      if (shared_spaces->find(dd::String_type{name}) != shared_spaces->end()) {
         (*error_count)++;
-        LogErr(ERROR_LEVEL, ER_AUTO_INCREMENT_NOT_SUPPORTED_FOR_FLOAT_DOUBLE,
-               schema->name().c_str(), table->name().c_str(),
-               col->name().c_str());
+        LogErr(ERROR_LEVEL, ER_SHARED_TABLESPACE_USED_BY_PARTITIONED_TABLE,
+               table->name().c_str(), name.c_str());
       }
     }
+  }
 
-    DBUG_EXECUTE_IF("upgrade_failed_during_init", (*error_count)++;);
+  // Check if AUTO_INCREMENT is used with DOUBLE/FLOAT
+  for (const auto &col : table->columns()) {
+    if (col->is_auto_increment() &&
+        (col->type() == dd::enum_column_types::DOUBLE ||
+         col->type() == dd::enum_column_types::FLOAT)) {
+      (*error_count)++;
+      LogErr(ERROR_LEVEL, ER_AUTO_INCREMENT_NOT_SUPPORTED_FOR_FLOAT_DOUBLE,
+             sn.c_str(), table->name().c_str(), col->name().c_str());
+    }
+  }
 
-    return error_count->has_too_many_errors();
-  };
+  DBUG_EXECUTE_IF("upgrade_failed_during_init", (*error_count)++;);
 
-  return thd->dd_client()->foreach<dd::Table>(table_key.get(), process_table);
+  return error_count->has_too_many_errors();
 }
 
-static bool check_events(THD *thd, std::unique_ptr<Schema> &schema,
-                         Upgrade_error_counter *error_count) {
-  std::unique_ptr<Object_key> event_key(
-      dd::Event::DD_table::create_key_by_schema_id(schema->id()));
+/**
+  Scans mysql.events and performs upgrade checks for events.
 
-  auto process_event = [&](std::unique_ptr<dd::Event> &event) {
+  @param thd THD
+  @param sni Schema names indexed on schema_id
+  @param[out] error_count error counter object
+  @return true if too many error encountered
+*/
+[[nodiscard("Error handling")]] bool check_all_events(
+    THD *thd, const Schema_name_index &sni,
+    Upgrade_error_counter *error_count) {
+  LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_CHECK_STATUS_MESSAGE,
+         "Checking events");
+
+  // Parse using the event's stored sql_mode.
+  Routine_event_context_guard guard(thd);
+  return thd->dd_client()->foreach<dd::Event>(nullptr, [&](const auto &evt) {
+    reset_thd(thd);
+    thd->mem_root->ClearForReuse();
+
+    thd->variables.sql_mode = static_cast<sql_mode_t>(evt->sql_mode());
+    auto it = sni.find(evt->schema_id());
+    assert(it != sni.end());
+    const auto &sn = it->second;
+
     dd::String_type sql;
-    if (build_event_sp(thd, event->name().c_str(), event->name().size(),
-                       event->definition().c_str(), event->definition().size(),
+    if (build_event_sp(thd, evt->name().c_str(), evt->name().size(),
+                       evt->definition().c_str(), evt->definition().size(),
                        &sql) ||
-        invalid_sql(thd, schema->name().c_str(), sql))
-      LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "Event",
-             schema->name().c_str(), event->name().c_str(),
-             Syntax_error_handler::error_message());
+        invalid_sql(thd, sn.c_str(), sql)) {
+      LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "Event", sn.c_str(),
+             evt->name().c_str(), Syntax_error_handler::error_message());
+    }
     return error_count->has_too_many_errors();
-  };
-
-  return thd->dd_client()->foreach<dd::Event>(event_key.get(), process_event);
+  });
 }
 
-static bool check_routines(THD *thd, std::unique_ptr<Schema> &schema,
-                           Upgrade_error_counter *error_count) {
-  std::unique_ptr<Object_key> routine_key(
-      dd::Routine::DD_table::create_key_by_schema_id(schema->id()));
+/**
+  Scans mysql.routines and performs upgrade checks for routines.
 
-  auto process_routine = [&](std::unique_ptr<dd::Routine> &routine) {
-    if (invalid_routine(thd, *schema, *routine))
-      LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "Routine",
-             schema->name().c_str(), routine->name().c_str(),
-             Syntax_error_handler::error_message());
+  @param thd THD
+  @param sni Schema names indexed on schema_id
+  @param[out] error_count error counter object
+  @return true if too many error encountered
+*/
+[[nodiscard("Error handling")]] bool check_all_routines(
+    THD *thd, const Schema_name_index &sni, Syntax_error_handler &,
+    Upgrade_error_counter *error_count) {
+  LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_CHECK_STATUS_MESSAGE,
+         "Checking routines");
+
+  return thd->dd_client()->foreach<dd::Routine>(nullptr, [&](const auto &rtn) {
+    reset_thd(thd);
+    thd->mem_root->ClearForReuse();
+
+    auto it = sni.find(rtn->schema_id());
+    assert(it != sni.end());
+    const auto &sn = it->second;
+
+    if (invalid_routine(thd, sn, *rtn)) {
+      LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "Routine", sn.c_str(),
+             rtn->name().c_str(), Syntax_error_handler::error_message());
+    }
     return error_count->has_too_many_errors();
-  };
-
-  return thd->dd_client()->foreach<dd::Routine>(routine_key.get(),
-                                                process_routine);
-}
-
-static bool check_views(THD *thd, std::unique_ptr<Schema> &schema,
-                        Upgrade_error_counter *error_count) {
-  std::unique_ptr<Object_key> view_key(
-      dd::View::DD_table::create_key_by_schema_id(schema->id()));
-
-  auto process_view = [&](std::unique_ptr<dd::View> &view) {
-    if (invalid_sql(thd, schema->name().c_str(), view->definition()))
-      LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "View",
-             schema->name().c_str(), view->name().c_str(),
-             Syntax_error_handler::error_message());
-    return error_count->has_too_many_errors();
-  };
-
-  return thd->dd_client()->foreach<dd::View>(view_key.get(), process_view);
+  });
 }
 
 /* Make sure the old unsupported "mysql_upgrade_info" file is removed. */
@@ -1075,21 +1152,29 @@ bool upgrade_pxc_only(THD *thd) {
   @param initialize   If this is the initialization of the data directory.
 */
 void update_upgrade_history_file(bool initialize) {
-  /* Name of the "mysql_upgrade_history" file. */
+  /* Step 1: Resolve the mysql_upgrade_history path in the current data
+  dir. */
   char upgrade_file[FN_REFLEN] = {0};
   fn_format(upgrade_file, "mysql_upgrade_history", mysql_real_data_home_ptr, "",
             MYF(0));
 
-  /* JSON keys. */
+  /* Step 2: Define the JSON member names used by the persisted
+  document. */
   constexpr char k_file_format[] = "file_format";
   constexpr char k_upgrade_history[] = "upgrade_history";
   constexpr char k_date[] = "date";
   constexpr char k_version[] = "version";
+  constexpr char k_update_history[] = "update_history";
+  constexpr char k_version_with_update[] = "version_with_update";
   constexpr char k_maturity[] = "maturity";
   constexpr char k_initialize[] = "initialize";
   constexpr char v_file_format[] = "1";
 
-  /* If > max entries, we keep the first and the (max - 1)  last ones. */
+  /*
+    Step 3: Define the parent-entry retention limit. When the limit is
+    exceeded, retain the initial parent entry and the newest parent
+    entries. update_history children have no separate retention limit.
+  */
   constexpr int MAX_HISTORY_SIZE = 1000;
   static_assert(MAX_HISTORY_SIZE >= 2,
                 "The upgrade history should contain at least the first "
@@ -1097,7 +1182,8 @@ void update_upgrade_history_file(bool initialize) {
   using namespace rapidjson;
   Document doc;
 
-  /* Open file if it exists, auto close on return. */
+  /* Step 4: Set up an auto-closing handle for all file read/write
+  paths. */
   auto deleter = [&](FILE *ptr) {
     if (ptr != nullptr) my_fclose(ptr, MYF(0));
   };
@@ -1108,8 +1194,13 @@ void update_upgrade_history_file(bool initialize) {
   bool file_exists = (my_stat(upgrade_file, &sa, MYF(0)) != nullptr);
   bool append = file_exists;  // Append to current doc if possible.
 
-  /* If the file exists, read the doc and see if it is valid. */
+  /*
+    Step 5: If history already exists, read it and validate its complete
+    structure before deciding whether it is safe to append. A malformed
+    audit file is replaced with a history containing only this invocation.
+  */
   if (file_exists) {
+    /* Step 5.1: Open the existing file for reading. */
     fp.reset(my_fopen(upgrade_file, O_RDONLY, MYF(0)));
     if (fp == nullptr) {
       LogErr(WARNING_LEVEL, ER_SERVER_CANT_OPEN_FILE, upgrade_file, my_errno(),
@@ -1117,7 +1208,8 @@ void update_upgrade_history_file(bool initialize) {
       return;
     }
 
-    /* Read contents into buffer. */
+    /* Step 5.2: Read the complete JSON document into an in-memory
+    buffer. */
     char buff[512] = {0};
     std::string parsed_value;
     do {
@@ -1125,57 +1217,190 @@ void update_upgrade_history_file(bool initialize) {
       buff[0] = '\0';
     } while (fgets(buff, sizeof(buff) - 1, fp.get()));
 
-    /* Parse JSON, check expected format. */
+    /*
+      Step 5.3: Parse and validate the persisted history. An unusable
+      document is replaced below because this audit file must not
+      prevent the server from starting. Missing update_history is
+      allowed for legacy parent entries, but a present update_history
+      must be a valid array of exact-version entries.
+    */
     ParseResult ok = doc.Parse(parsed_value.c_str());
-    if (!(ok && doc.IsObject() && doc[k_file_format].IsString() &&
-          doc[k_upgrade_history].IsArray())) {
+    bool valid_history = ok && doc.IsObject() && doc.HasMember(k_file_format) &&
+                         doc[k_file_format].IsString() &&
+                         doc.HasMember(k_upgrade_history) &&
+                         doc[k_upgrade_history].IsArray();
+    if (valid_history) {
+      const Value &hist = doc[k_upgrade_history];
+      for (auto parent = hist.Begin(); parent != hist.End() && valid_history;
+           ++parent) {
+        if (!parent->IsObject() || !parent->HasMember(k_version) ||
+            !(*parent)[k_version].IsString()) {
+          valid_history = false;
+          break;
+        }
+
+        if (!parent->HasMember(k_update_history)) continue;
+
+        const Value &updates = (*parent)[k_update_history];
+        if (!updates.IsArray()) {
+          valid_history = false;
+          break;
+        }
+
+        for (auto update = updates.Begin(); update != updates.End(); ++update) {
+          if (!update->IsObject() ||
+              !update->HasMember(k_version_with_update) ||
+              !(*update)[k_version_with_update].IsString()) {
+            valid_history = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!valid_history) {
       LogErr(WARNING_LEVEL, ER_INVALID_FILE_FORMAT, upgrade_file);
       append = false;  // Cannot append, must overwrite with an empty doc.
     }
   }
 
-  /* If the file existed with valid contents, append, otherwise, overwrite. */
+  Value *update_history = nullptr;
+  bool add_upgrade_history_entry = true;
+
+  /*
+    Step 6: Select where to record this server invocation.
+
+    - A different latest parent version requires a new parent entry.
+    - A matching parent records the exact release in its update_history.
+    - A missing update_history is migrated by recording only this
+      invocation.
+  */
   if (append) {
-    /* If current version is same as last entry, return. */
+    /*
+      Step 6.1: Inspect only the latest parent entry. The parent version
+      is the compatibility version; its update_history contains the
+      exact releases, including update 0, recorded during this visit to
+      the parent.
+    */
     Value &hist = doc[k_upgrade_history].GetArray();
     int count = hist.Size();
-    if (count > 0 &&
-        !strcmp(hist[count - 1][k_version].GetString(), server_version))
-      return;
+    if (count > 0) {
+      Value &last_entry = hist[count - 1];
+      if (last_entry.IsObject() && last_entry.HasMember(k_version) &&
+          last_entry[k_version].IsString() &&
+          !strcmp(last_entry[k_version].GetString(), server_version)) {
+        if (!last_entry.HasMember(k_update_history)) {
+          /*
+            Step 6.1.1: Migrate a matching legacy parent. Add an empty
+            child array now, then record only the current exact release;
+            do not invent releases that ran before update_history
+            existed.
+          */
+          Value updates(kArrayType);
+          last_entry.AddMember(k_update_history, updates, doc.GetAllocator());
+          update_history = &last_entry[k_update_history];
+          add_upgrade_history_entry = false;
+        } else if (last_entry[k_update_history].IsArray()) {
+          /*
+            Step 6.1.2: Use the existing child array for a matching
+            parent. Compare only its newest usable child because it
+            represents the immediately preceding exact release for this
+            parent visit.
+          */
+          Value &updates = last_entry[k_update_history].GetArray();
+          const int update_count = updates.Size();
+          if (update_count > 0) {
+            Value &last_update = updates[update_count - 1];
+            if (last_update.IsObject() &&
+                last_update.HasMember(k_version_with_update) &&
+                last_update[k_version_with_update].IsString() &&
+                !strcmp(last_update[k_version_with_update].GetString(),
+                        server_version_with_update))
+              return;  // Step 6.1.2a: Exact-version restart; no file write.
+          }
 
-    /* If the doc contains too many entries, remove from the second and on. */
-    int remove_count = (count - MAX_HISTORY_SIZE) + 1;
-    if (remove_count > 0) {
-      hist.Erase(hist.Begin() + 1, hist.Begin() + remove_count + 1);
+          /*
+            Step 6.1.2b: The child array is empty or the exact version
+            changed. Append the current child in Step 8 rather than adding
+            another parent entry.
+          */
+          update_history = &updates;
+          add_upgrade_history_entry = false;
+        }
+      }
+    }
+
+    if (add_upgrade_history_entry) {
+      /*
+      Step 6.2: Apply the parent-entry cap before adding a new
+      parent.
+      */
+      int remove_count = (count - MAX_HISTORY_SIZE) + 1;
+      if (remove_count > 0) {
+        hist.Erase(hist.Begin() + 1, hist.Begin() + remove_count + 1);
+      }
     }
   } else {
-    /* Otherwise, if no file existed, initialize an empty JSON document. */
+    /* Step 6.3: Create a new empty top-level document after no usable
+    input. */
     doc.SetObject();
     doc.AddMember(k_file_format, v_file_format, doc.GetAllocator());
     Value history(kArrayType);
     doc.AddMember(k_upgrade_history, history, doc.GetAllocator());
   }
 
-  /* Append timestamp, MYSQL_SERVER_VERSION and LTS info to version array. */
+  /*
+    Step 7: Build the common exact-release child for this server
+    invocation. The timestamp is shared with a new parent when one is
+    also created.
+  */
   std::stringstream str;
   std::time_t sec = my_micro_time() / 1000000;
   str << std::put_time(std::gmtime(&sec), "%F %T");
-  Value date(str.str().c_str(), str.str().size(), doc.GetAllocator());
-  Value version(server_version, strlen(server_version), doc.GetAllocator());
-  Value maturity(MYSQL_VERSION_MATURITY);
+  const std::string date_string = str.str();
+  auto make_update_entry = [&]() {
+    Value entry(kObjectType);
+    Value date(date_string.c_str(), date_string.size(), doc.GetAllocator());
+    Value version_with_update(server_version_with_update,
+                              strlen(server_version_with_update),
+                              doc.GetAllocator());
+    entry.AddMember(k_date, date, doc.GetAllocator());
+    entry.AddMember(k_version_with_update, version_with_update,
+                    doc.GetAllocator());
+    return entry;
+  };
 
-  Value new_version;
-  new_version.SetObject();
-  new_version.AddMember(k_date, date, doc.GetAllocator());
-  new_version.AddMember(k_version, version, doc.GetAllocator());
-  new_version.AddMember(k_maturity, maturity, doc.GetAllocator());
-  if (initialize) {
-    Value init(true);
-    new_version.AddMember(k_initialize, init, doc.GetAllocator());
+  if (add_upgrade_history_entry) {
+    /*
+      Step 8.1: Add a new parent for a changed compatibility version,
+      and seed its update_history with the exact release that created
+      the parent.
+    */
+    Value new_version(kObjectType);
+    Value date(date_string.c_str(), date_string.size(), doc.GetAllocator());
+    Value version(server_version, strlen(server_version), doc.GetAllocator());
+    Value maturity(MYSQL_VERSION_MATURITY);
+    Value updates(kArrayType);
+    updates.PushBack(make_update_entry(), doc.GetAllocator());
+
+    new_version.AddMember(k_date, date, doc.GetAllocator());
+    new_version.AddMember(k_version, version, doc.GetAllocator());
+    new_version.AddMember(k_maturity, maturity, doc.GetAllocator());
+    if (initialize) {
+      Value init(true);
+      new_version.AddMember(k_initialize, init, doc.GetAllocator());
+    }
+    new_version.AddMember(k_update_history, updates, doc.GetAllocator());
+    doc[k_upgrade_history].GetArray().PushBack(new_version, doc.GetAllocator());
+  } else {
+    /*
+      Step 8.2: Append the child selected for the existing latest
+      parent.
+    */
+    update_history->PushBack(make_update_entry(), doc.GetAllocator());
   }
-  doc[k_upgrade_history].GetArray().PushBack(new_version, doc.GetAllocator());
 
-  /* Reopen the file, which is auto closed on function return. */
+  /* Step 9: Open the history file for replacement after the JSON is
+  complete. */
   fp.reset(my_fopen(upgrade_file, O_CREAT | O_TRUNC | O_WRONLY, MYF(0)));
   if (fp == nullptr) {
     LogErr(WARNING_LEVEL, ER_SERVER_CANT_OPEN_FILE, upgrade_file, my_errno(),
@@ -1183,7 +1408,8 @@ void update_upgrade_history_file(bool initialize) {
     return;
   }
 
-  /* Write JSON document to a buffer and further to file with a newline. */
+  /* Step 9.1: Serialize the JSON document and write one
+  newline-terminated row. */
   rapidjson::StringBuffer buffer;
   rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
   doc.Accept(writer);
@@ -1230,36 +1456,59 @@ bool do_server_upgrade_checks(THD *thd) {
   Upgrade_error_counter error_count;
   Syntax_error_handler error_handler(&error_count);
   thd->push_internal_handler(&error_handler);
+  auto ehgrd = create_scope_guard([&]() { thd->pop_internal_handler(); });
 
-  auto process_schema = [&](std::unique_ptr<Schema> &schema) {
-    return check_tables(thd, schema, &shared_spaces, &error_count) ||
-           check_events(thd, schema, &error_count) ||
-           check_routines(thd, schema, &error_count) ||
-           check_views(thd, schema, &error_count) ||
-           check_table_funs(thd, schema, &error_count);
-  };
-
-  if (thd->dd_client()->foreach<dd::Schema>(nullptr, process_schema) ||
-      error_count.has_errors()) {
-    thd->pop_internal_handler();
+  // Create index id -> schema_name
+  Schema_name_index schema_name_index;
+  if (thd->dd_client()->foreach<dd::Schema>(nullptr, [&](auto &sch) {
+        schema_name_index.emplace(sch->id(), sch->name());
+        return false;
+      })) {
     return dd::end_transaction(thd, true);
   }
+
+  LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_CHECK_STATUS_MESSAGE,
+         "Starting upgrade checks");
+
+  // Need to create a temporary mem_root since thd->mem_root contains state
+  // which will be used after upgrade checks have been performed.
+  MEM_ROOT dd_query_root{PSI_INSTRUMENT_ME,
+                         thd->variables.query_alloc_block_size};
+  Query_arena saved_query_arena;
+  saved_query_arena.set_query_arena(*thd);
+  auto query_arena_guard = create_scope_guard([&]() {
+    reset_thd(thd);
+    thd->set_query_arena(saved_query_arena);
+  });
+  thd->mem_root = &dd_query_root;
+  thd->reset_item_list();
+
+  if (check_all_abstract_tables(thd, schema_name_index, &shared_spaces,
+                                &error_count) ||
+      check_all_events(thd, schema_name_index, &error_count) ||
+      check_all_routines(thd, schema_name_index, error_handler, &error_count) ||
+      error_count.has_errors()) {
+    return dd::end_transaction(thd, true);
+  }
+  LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_CHECK_STATUS_MESSAGE,
+         "Upgrade checks completed");
+
   ulong non_std_key_cnt = deprecated_use_fk_on_non_standard_key_count;
   if (non_std_key_cnt != 0) {
     LogErr(WARNING_LEVEL, ER_USAGE_DEPRECATION_COUNTER,
            "foreign key referring to a non-unique or partial key",
            std::to_string(non_std_key_cnt).c_str(), "during upgrade");
   }
-  thd->pop_internal_handler();
+
   return false;
 }
 
 /**
   Validate a dd::Routine object.
 */
-bool invalid_routine(THD *thd, const dd::Schema &schema,
+bool invalid_routine(THD *thd, const dd::String_type &schema_name,
                      const dd::Routine &routine) {
-  Routine_event_context_guard guard(thd);
+  Routine_event_context_guard recg{thd};
   sp_head *sp = nullptr;
   st_sp_chistics chistics;
   prepare_sp_chistics_from_dd_routine(thd, &routine, &chistics);
@@ -1279,7 +1528,7 @@ bool invalid_routine(THD *thd, const dd::Schema &schema,
       thd,
       routine.type() == dd::Routine::RT_FUNCTION ? enum_sp_type::FUNCTION
                                                  : enum_sp_type::PROCEDURE,
-      schema.name().c_str(), schema.name().size(), routine.name().c_str(),
+      schema_name.c_str(), schema_name.size(), routine.name().c_str(),
       routine.name().size(), &sp, routine.sql_mode(),
       routine.parameter_str().c_str(), return_type_str.c_str(),
       routine.definition().c_str(), &chistics, routine.definer_user().c_str(),
@@ -1320,6 +1569,9 @@ bool invalid_triggers(THD *thd, const char *schema_name,
   return Syntax_error_handler::has_errors();
 }
 
+/**
+  Validate the SQL string provided.
+*/
 bool invalid_sql(THD *thd, const char *dbname, const dd::String_type &sql) {
   bool error = false;
   Parser_state *old = thd->m_parser_state;
@@ -1499,7 +1751,8 @@ static const char *percona_telemetry_install[] = {
     "THISISACOMBINATIONOFINVALIDSALTANDPASSWORDTHATMUSTNEVERBRBEUSED','N',"
     "CURRENT_TIMESTAMP,NULL,'Y', 'N', 'N', NULL, NULL, NULL, NULL);\n",
     "UPDATE mysql.user SET Select_priv = 'Y', Repl_slave_priv = 'Y', "
-    "Repl_client_priv = 'Y' WHERE User = 'percona.telemetry' AND Host = 'localhost';\n",
+    "Repl_client_priv = 'Y' WHERE User = 'percona.telemetry' AND Host = "
+    "'localhost';\n",
     "UPDATE mysql.user SET Shutdown_priv = 'N', Super_priv = 'N', "
     "Create_role_priv = 'N', Drop_role_priv = 'N' WHERE User = "
     "'percona.telemetry' AND Host = 'localhost';\n",
@@ -1509,7 +1762,8 @@ static const char *percona_telemetry_uninstall[] = {
     "USE mysql;\n",
     "DELETE FROM mysql.component WHERE "
     "component_urn=\"file://component_percona_telemetry\"\n;",
-    "DELETE FROM mysql.user WHERE user='percona.telemetry' AND Host = 'localhost';\n",
+    "DELETE FROM mysql.user WHERE user='percona.telemetry' AND Host = "
+    "'localhost';\n",
     NULL};
 
 /**
@@ -1578,5 +1832,102 @@ bool I_S_upgrade_required() {
          opt_upgrade_mode == UPGRADE_FORCE;
 }
 
+/**
+  This function is used a replacement for open_table() when performing checks
+  which cannot be done using the dd::Table object alone.
+
+  It performs the same checks as opening the table would have,
+  but uses the schema name and dd::Table objects passed as arguments so that a
+  new scan of the dd tables is avoided. It does this by cherry-picking what it
+  needs from get_table_share(). It does not cache the share and
+  consequently does not acquire LOCK_open, does not update schema options,
+  and does not read of histograms.
+
+  Note that since LOCK_open is not acquired the share is relased using
+  share->destroy() rather than free_table_share(), and we don't assign a new
+  table id to the share. Neither are required for this use of an uncached share.
+
+  @param thd THD
+  @param sn schema name
+  @param tn table name
+  @param table dd::Table object from for_each iteration
+
+  @return true on error
+*/
+[[nodiscard("Error handling")]] bool mock_open_to_check_def(
+    THD *thd, const char *sn, const char *tn, const dd::Table &table) {
+  // Note that we create a proper TDC key for the share, even if we are not
+  // going to cache it. The reason being that alloc_table_share() utilizes
+  // set_table_cache_key() to ALSO set TABLE_SHARE::db and
+  // TABLE_SHARE::table_name, which are very much needed also for an uncached
+  // share.
+  MDL_key mdl_key{MDL_key::TABLE, sn, tn};
+  TABLE_SHARE *share =
+      alloc_table_share(sn, tn, pointer_cast<const char *>(mdl_key.ptr() + 1),
+                        mdl_key.length() - 1, false);
+  if (share == nullptr) {
+    return true;
+  }
+
+  auto free_share_grd = create_scope_guard([&]() { share->destroy(); });
+
+  if (open_table_def(thd, share, table)) {
+    return true;
+  }
+
+  TABLE table_instance;
+  int error =
+      open_table_from_share(thd, share, tn, 0, EXTRA_RECORD, thd->open_options,
+                            &table_instance, false, &table);
+
+  error |= closefrm(&table_instance, false);
+
+  return error != 0;
+}
+
+/**
+  Scans mysql.tables and performs upgrade checks for tables and views.
+
+  @param thd THD
+  @param sni Schema names indexed on schema_id
+  @param shared_spaces set of shared tablespace names
+  @param[out] error_count error counter object
+  @return true if too many error encountered
+*/
+[[nodiscard("Error handling")]] bool check_all_abstract_tables(
+    THD *thd, const Schema_name_index &sni,
+    const std::set<dd::String_type> *shared_spaces,
+    Upgrade_error_counter *error_count) {
+  LogErr(INFORMATION_LEVEL, ER_SERVER_UPGRADE_CHECK_STATUS_MESSAGE,
+         "Checking tables and views");
+
+  return thd->dd_client()->foreach<dd::Abstract_table>(
+      nullptr, [&](const auto &atbl) {
+        reset_thd(thd);
+        thd->mem_root->ClearForReuse();
+
+        auto it = sni.find(atbl->schema_id());
+        assert(it != sni.end());
+        const auto &sn = it->second;
+
+        auto tt = atbl->type();
+        assert(tt != dd::enum_table_type::INVALID_TABLE);
+        if (tt == dd::enum_table_type::BASE_TABLE) {
+          // Seems we cannot pointer_cast from Abstract_table to Table (or
+          // View), at least not on Windows. (The pointer obtained from
+          // pointer_cast and dynamic_cast is not the same)
+          dd::Table *tbl = dynamic_cast<dd::Table *>(atbl.get());
+          if (check_single_table(thd, sn, tbl, shared_spaces, error_count)) {
+            return true;
+          }
+          return check_single_table_funs(thd, sn, tbl, error_count);
+        }
+        dd::View *view = dynamic_cast<dd::View *>(atbl.get());
+        if (invalid_sql(thd, sn.c_str(), view->definition()))
+          LogErr(ERROR_LEVEL, ER_UPGRADE_PARSE_ERROR, "View", sn.c_str(),
+                 view->name().c_str(), Syntax_error_handler::error_message());
+        return error_count->has_too_many_errors();
+      });
+}
 }  // namespace upgrade
 }  // namespace dd

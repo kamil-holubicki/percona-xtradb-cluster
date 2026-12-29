@@ -31,6 +31,7 @@
 #include <sys/types.h>
 #include <algorithm>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +39,7 @@
 #include "my_dbug.h"
 #include "my_inttypes.h"
 #include "my_macros.h"
+#include "mysql/binlog/event/export/binary_log_funcs.h"
 #include "sql/psi_memory_key.h"
 
 struct MY_BITMAP;
@@ -274,6 +276,14 @@ class table_def {
   ~table_def();
 
   /**
+    Return whether the table definition metadata was decoded successfully.
+
+    @retval true if the field metadata stream is well-formed and fully consumed
+    @retval false if metadata decoding did not match the encoded metadata bounds
+  */
+  bool is_valid() const { return m_is_valid; }
+
+  /**
     Return the number of fields there is type data for.
 
     @return The number of fields that there is type data for.
@@ -414,6 +424,15 @@ class table_def {
   */
   uint32 calc_field_size(uint col, const uchar *master_data) const;
 
+  /*
+    This function returns the field size in raw bytes after checking that any
+    field length bytes read from master_data fit within available.
+  */
+  enum_calc_field_size_status calc_field_size_checked(uint col,
+                                                      const uchar *master_data,
+                                                      size_t available,
+                                                      uint32 *field_size) const;
+
   std::vector<unsigned int>::const_iterator get_vector_dimensionality_begin()
       const {
     return m_vector_dimensionality.begin();
@@ -526,6 +545,8 @@ class table_def {
   bool *m_is_array;
   bool m_is_gipk_set;
   bool m_is_gipk_on_table;
+  /// Whether the serialized field metadata stream decoded within bounds.
+  bool m_is_valid{true};
   std::vector<unsigned int> m_vector_dimensionality;
 };
 
@@ -576,21 +597,24 @@ class Deferred_log_events {
   immediate output of save_field_metadata(), this function have to be used
   as translator.
 
-  @param buffer Field metadata, in the character stream form produced by
-                save_field_metadata.
-  @param binlog_type The type of the field, in the form returned by
-                      Field::binlog_type and stored in Table_map_log_event.
-  @retval pair where:
-  - the first component is the length of the metadata within 'buffer',
+  @param buffer        Field metadata, in the character stream form produced by
+                       save_field_metadata.
+  @param metadata_size Number of bytes available in @c buffer.
+  @param binlog_type   The type of the field, in the form returned by
+                       Field::binlog_type and stored in Table_map_log_event.
+  @retval tuple where:
+  - the first component is true if decoding would read beyond
+    @c metadata_size, false otherwise.
+  - the second component is the length of the metadata within 'buffer',
     i.e., how much the buffer pointer should move forward in order to skip it.
-  - the second component is pair containing:
+  - the third component is pair containing:
     - the metadata, encoded as an 'uint', in the form required by e.g.
       show_sql_type.
     - bool indicating whether the field is array (true) or a scalar (false)
 */
 
-std::pair<my_off_t, std::pair<uint, bool>> read_field_metadata(
-    const uchar *buffer, enum_field_types binlog_type);
+std::tuple<bool, my_off_t, std::pair<uint, bool>> read_field_metadata(
+    const uchar *buffer, uint metadata_size, enum_field_types binlog_type);
 
 // NB. number of printed bit values is limited to sizeof(buf) - 1
 #define DBUG_PRINT_BITSET(N, FRM, BS)                                   \

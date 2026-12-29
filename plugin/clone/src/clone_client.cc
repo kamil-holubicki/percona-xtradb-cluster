@@ -33,7 +33,8 @@ Clone Plugin: Client implementation
 #include "plugin/clone/include/clone_os.h"
 
 #include "my_byteorder.h"
-#include "my_systime.h"  // my_sleep()
+#include "my_systime.h"      // my_sleep()
+#include "sql/sql_plugin.h"  // For check_valid_path() only.
 #include "sql/sql_thd_internal_api.h"
 #include "sql_string.h"
 
@@ -1019,6 +1020,10 @@ bool Client::plugin_is_loadable(std::string &so_name) {
     return false;
   }
 
+  if (check_valid_path(so_name.c_str(), so_name.length())) {
+    return false;
+  }
+
   std::string path(configs[0].second);
   path.append("/");
   path.append(so_name);
@@ -1301,6 +1306,10 @@ int Client::add_plugin_with_so(const uchar *packet, size_t length) {
   auto err = extract_key_value(packet, length, plugin);
 
   if (err == 0) {
+    DBUG_EXECUTE_IF("clone_inject_invalid_donor_plugin_so", {
+      plugin.first.assign("clone_path_traversal");
+      plugin.second.assign("../clone_path_traversal.so");
+    });
     m_parameters.m_plugins_with_so.push_back(plugin);
   }
   return (err);
@@ -1491,7 +1500,12 @@ int Client::serialize_ack_cmd(size_t &buf_len) {
   buf_ptr += 4;
 
   /* Store Locator */
-  buf_ptr += loc->serialize(buf_ptr);
+  const auto serialized_length = loc->serialize(buf_ptr);
+  DBUG_EXECUTE_IF("clone_send_invalid_ack_locator_db_type", {
+    /* Simulate a serialized ACK locator with invalid engine type (0xff). */
+    *buf_ptr = 0xff;
+  });
+  buf_ptr += serialized_length;
 
   /* Store descriptor length */
   int4store(buf_ptr, m_conn_aux.m_buf_len);
@@ -1543,7 +1557,19 @@ int Client::serialize_init_cmd(size_t &buf_len) {
 
   /* Store SE information and Locators */
   for (auto &loc : m_share->m_storage_vec) {
-    buf_ptr += loc.serialize(buf_ptr);
+    const auto serialized_length = loc.serialize(buf_ptr);
+    DBUG_EXECUTE_IF("clone_send_invalid_locator_db_type", {
+      /* Simulate a serialized locator with invalid engine type (0xff). */
+      *buf_ptr = 0xff;
+    });
+    DBUG_EXECUTE_IF("clone_send_locator_db_type_without_clone_callbacks", {
+      /*
+        Keep the locator payload unchanged, but serialize an installed engine
+        type whose handlerton does not provide clone callbacks.
+      */
+      *buf_ptr = static_cast<uchar>(DB_TYPE_MYISAM);
+    });
+    buf_ptr += serialized_length;
   }
 
   return (err);
@@ -1840,16 +1866,24 @@ int Client::set_locators(const uchar *buffer, size_t length) {
 int Client::set_descriptor(const uchar *buffer, size_t length) {
   int err = 0;
 
+  if (length == 0) {
+    return ER_CLONE_PROTOCOL;
+  }
   /* Get Storage Engine */
   auto db_type = static_cast<enum legacy_db_type>(*buffer);
   ++buffer;
   length--;
 
+  if (length == 0) {
+    return ER_CLONE_PROTOCOL;
+  }
   /* Get Locator Index */
   auto loc_index = *buffer;
   ++buffer;
   length--;
-
+  if (loc_index >= m_share->m_storage_vec.size()) {
+    return ER_CLONE_PROTOCOL;
+  }
   auto *loc = &m_share->m_storage_vec[loc_index];
   auto *hton = loc->m_hton;
 

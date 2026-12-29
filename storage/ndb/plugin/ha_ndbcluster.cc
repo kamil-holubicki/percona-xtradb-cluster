@@ -1077,50 +1077,6 @@ static inline int execute_no_commit_ie(Thd_ndb *thd_ndb,
   return res;
 }
 
-Thd_ndb::Thd_ndb(THD *thd, const char *name)
-    : m_thd(thd),
-      options(0),
-      trans_options(0),
-      m_ddl_ctx(nullptr),
-      m_thread_name(name),
-      m_batch_mem_root(key_memory_thd_ndb_batch_mem_root,
-                       BATCH_MEM_ROOT_BLOCK_SIZE),
-      global_schema_lock_trans(nullptr),
-      global_schema_lock_count(0),
-      global_schema_lock_error(0),
-      schema_locks_count(0),
-      m_last_commit_epoch_session(0) {
-  connection = ndb_get_cluster_connection();
-  m_connect_count = connection->get_connect_count();
-  ndb = new Ndb(connection, "");
-  save_point_count = 0;
-  trans = nullptr;
-  m_handler = nullptr;
-  m_unsent_bytes = 0;
-  m_unsent_blob_ops = false;
-  m_execute_count = 0;
-  m_scan_count = 0;
-  m_pruned_scan_count = 0;
-  m_sorted_scan_count = 0;
-  m_pushed_queries_defined = 0;
-  m_pushed_queries_dropped = 0;
-  m_pushed_queries_executed = 0;
-  m_pushed_reads = 0;
-}
-
-Thd_ndb::~Thd_ndb() {
-  assert(global_schema_lock_count == 0);
-  assert(m_ddl_ctx == nullptr);
-
-  // The applier uses the Ndb object when removing its NdbApi table from dict
-  // cache, release applier first
-  m_applier.reset();
-
-  delete ndb;
-
-  m_batch_mem_root.Clear();
-}
-
 void ha_ndbcluster::set_rec_per_key(THD *thd) {
   DBUG_TRACE;
   /*
@@ -1533,7 +1489,7 @@ int ha_ndbcluster::get_ndb_blobs_value_hook(NdbBlob *ndb_blob, void *arg) {
    * to allow Blob read related resources to be freed
    * early
    */
-  const bool autocommit = (get_thd_ndb(current_thd)->m_handler != nullptr);
+  const bool autocommit = (get_thd_ndb(current_thd)->m_autocommit);
   if (!autocommit && !ha->m_active_cursor) {
     for (uint i = 0; i < ha->table->s->fields; i++) {
       Field *field = ha->table->field[i];
@@ -4981,7 +4937,7 @@ int ha_ndbcluster::ndb_write_row(uchar *record, bool primary_key_update,
   }
   assert(trans);
 
-  ha_statistic_increment(&System_status_var::ha_write_count);
+  HA_STATISTIC_INCREMENT(ha_write_count);
 
   /*
      Setup OperationOptions
@@ -5477,6 +5433,7 @@ int ha_ndbcluster::exec_bulk_update(uint *dup_key_found) {
    * - if rbwr not enabled, execute_commit() done in ndbcluster_commit().
    */
   if (m_thd_ndb->m_handler && m_read_before_write_removal_possible) {
+    assert(m_thd_ndb->m_autocommit);
     /*
       This is an autocommit involving only one table and rbwr is on
 
@@ -5518,6 +5475,7 @@ int ha_ndbcluster::exec_bulk_update(uint *dup_key_found) {
   }
 
   if (m_thd_ndb->m_handler && !m_thd_ndb->m_unsent_blob_ops) {
+    assert(m_thd_ndb->m_autocommit);
     // Execute at commit time(in 'ndbcluster_commit') to save a round trip
     DBUG_PRINT("exit", ("skip execute - simple autocommit"));
     return 0;
@@ -5627,7 +5585,7 @@ int ha_ndbcluster::ndb_update_row(const uchar *old_data, uchar *new_data,
     if (peek_res != HA_ERR_KEY_NOT_FOUND) return peek_res;
   }
 
-  ha_statistic_increment(&System_status_var::ha_update_count);
+  HA_STATISTIC_INCREMENT(ha_update_count);
 
   bool skip_partition_for_unique_index = false;
   if (m_use_partition_pruning) {
@@ -5866,6 +5824,7 @@ int ha_ndbcluster::end_bulk_delete() {
   }
 
   if (m_thd_ndb->m_handler && m_read_before_write_removal_possible) {
+    assert(m_thd_ndb->m_autocommit);
     /*
       This is an autocommit involving only one table and rbwr is on
 
@@ -5908,6 +5867,7 @@ int ha_ndbcluster::end_bulk_delete() {
   }
 
   if (m_thd_ndb->m_handler) {
+    assert(m_thd_ndb->m_autocommit);
     // Execute at commit time(in 'ndbcluster_commit') to save a round trip
     DBUG_PRINT("exit", ("skip execute - simple autocommit"));
     return 0;
@@ -5957,7 +5917,7 @@ int ha_ndbcluster::ndb_delete_row(const uchar *record,
   NdbTransaction *trans = m_thd_ndb->trans;
   assert(trans);
 
-  ha_statistic_increment(&System_status_var::ha_delete_count);
+  HA_STATISTIC_INCREMENT(ha_delete_count);
 
   bool skip_partition_for_unique_index = false;
   if (m_use_partition_pruning) {
@@ -6401,14 +6361,14 @@ int ha_ndbcluster::index_read(uchar *buf, const uchar *key, uint key_len,
 
 int ha_ndbcluster::index_next(uchar *buf) {
   DBUG_TRACE;
-  ha_statistic_increment(&System_status_var::ha_read_next_count);
+  HA_STATISTIC_INCREMENT(ha_read_next_count);
   const int error = next_result(buf);
   return error;
 }
 
 int ha_ndbcluster::index_prev(uchar *buf) {
   DBUG_TRACE;
-  ha_statistic_increment(&System_status_var::ha_read_prev_count);
+  HA_STATISTIC_INCREMENT(ha_read_prev_count);
   const int error = next_result(buf);
   return error;
 }
@@ -6417,7 +6377,7 @@ int ha_ndbcluster::index_first(uchar *buf) {
   DBUG_TRACE;
   if (!m_index[active_index].index)
     return fail_index_offline(table, active_index);
-  ha_statistic_increment(&System_status_var::ha_read_first_count);
+  HA_STATISTIC_INCREMENT(ha_read_first_count);
   // Start the ordered index scan and fetch the first row
 
   // Only HA_READ_ORDER indexes get called by index_first
@@ -6430,7 +6390,7 @@ int ha_ndbcluster::index_last(uchar *buf) {
   DBUG_TRACE;
   if (!m_index[active_index].index)
     return fail_index_offline(table, active_index);
-  ha_statistic_increment(&System_status_var::ha_read_last_count);
+  HA_STATISTIC_INCREMENT(ha_read_last_count);
   const int error =
       ordered_index_scan(nullptr, nullptr, m_sorted, true, buf, nullptr);
   return error;
@@ -6440,7 +6400,7 @@ int ha_ndbcluster::index_next_same(uchar *buf,
                                    const uchar *key [[maybe_unused]],
                                    uint length [[maybe_unused]]) {
   DBUG_TRACE;
-  ha_statistic_increment(&System_status_var::ha_read_next_count);
+  HA_STATISTIC_INCREMENT(ha_read_next_count);
   const int error = next_result(buf);
   return error;
 }
@@ -6653,7 +6613,7 @@ int ha_ndbcluster::rnd_end() {
 
 int ha_ndbcluster::rnd_next(uchar *buf) {
   DBUG_TRACE;
-  ha_statistic_increment(&System_status_var::ha_read_rnd_next_count);
+  HA_STATISTIC_INCREMENT(ha_read_rnd_next_count);
 
   int error;
   if (m_active_cursor || m_active_query)
@@ -6672,7 +6632,7 @@ int ha_ndbcluster::rnd_next(uchar *buf) {
 
 int ha_ndbcluster::rnd_pos(uchar *buf, uchar *pos) {
   DBUG_TRACE;
-  ha_statistic_increment(&System_status_var::ha_read_rnd_count);
+  HA_STATISTIC_INCREMENT(ha_read_rnd_count);
   // The primary key for the record is stored in pos
   // Perform a pk_read using primary key "index"
   {
@@ -7490,10 +7450,14 @@ int ha_ndbcluster::start_statement(THD *thd, Thd_ndb *thd_ndb,
 
     if (thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN)) {
       m_thd_ndb->m_handler = nullptr;
+      m_thd_ndb->m_autocommit = false;
     } else {
+      DBUG_PRINT("info",
+                 ("Autocommit, setting up m_handler to point to this handler"));
       // This is an autocommit, setup reference to this handler for use in
       // the commit phase, deferring execute for optimization reasons
       m_thd_ndb->m_handler = this;
+      m_thd_ndb->m_autocommit = true;
     }
 
     if (trans == nullptr) {
@@ -7520,6 +7484,9 @@ int ha_ndbcluster::start_statement(THD *thd, Thd_ndb *thd_ndb,
     }
 
   } else {
+    DBUG_PRINT(
+        "info",
+        ("More than one handler involved, resetting m_handler to nullptr"));
     // There are more than one handler involved, execute deferral not possible
     m_thd_ndb->m_handler = nullptr;
   }
@@ -7609,6 +7576,7 @@ int ha_ndbcluster::external_lock(THD *thd, int lock_type) {
         thd_ndb->ndb->closeTransaction(thd_ndb->trans);
         thd_ndb->trans = nullptr;
         thd_ndb->m_handler = nullptr;
+        thd_ndb->m_autocommit = false;
       }
     }
 
@@ -7929,6 +7897,7 @@ int ndbcluster_commit(handlerton *, THD *thd, bool all) {
   } else {
     if (thd_ndb->m_handler &&
         thd_ndb->m_handler->m_read_before_write_removal_possible) {
+      assert(thd_ndb->m_autocommit);
       // This is an autocommit involving only one table and rbwr is on, thus
       // the transaction should already have been committed early
       DBUG_PRINT("info", ("autocommit+rbwr, transaction committed early"));
@@ -7983,6 +7952,7 @@ int ndbcluster_commit(handlerton *, THD *thd, bool all) {
   ndb->closeTransaction(trans);
   thd_ndb->trans = nullptr;
   thd_ndb->m_handler = nullptr;
+  thd_ndb->m_autocommit = false;
 
   return res;
 }
@@ -8053,6 +8023,7 @@ static int ndbcluster_rollback(handlerton *, THD *thd, bool all) {
   ndb->closeTransaction(trans);
   thd_ndb->trans = nullptr;
   thd_ndb->m_handler = nullptr;
+  thd_ndb->m_autocommit = false;
 
   Ndb_applier *const applier = thd_ndb->get_applier();
   if (applier) {
@@ -13665,7 +13636,7 @@ int ha_ndbcluster::multi_range_read_init(RANGE_SEQ_IF *seq_funcs,
   m_range_res = mrr_funcs.next(mrr_iter, &mrr_cur_range);
   const bool mrr_need_range_assoc = !(mode & HA_MRR_NO_ASSOCIATION);
   if (mrr_need_range_assoc) {
-    ha_statistic_increment(&System_status_var::ha_multi_range_read_init_count);
+    HA_STATISTIC_INCREMENT(ha_multi_range_read_init_count);
   }
 
   /*

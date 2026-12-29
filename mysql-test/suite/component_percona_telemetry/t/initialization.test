@@ -1,0 +1,25 @@
+--source include/have_percona_telemetry.inc
+
+CALL mtr.add_suppression("Option --authentication-policy is set to an invalid value");
+CALL mtr.add_suppression("\\[MY-010119\\] \\[Server\\] Aborting");
+
+--echo ### Shutdown
+--source include/shutdown_mysqld.inc
+
+--echo ### Start with invalid option
+# The policy names a plugin that does not exist, so authentication_policy::init()
+# rejects it and the server aborts. A server variable such as
+# --mysql_native_password=OFF would not do: once the variable is gone, the
+# server rejects it as unknown while parsing options and never logs the message
+# waited for below.
+--let $restart_parameters=--authentication-policy=no_such_auth_plugin
+--source include/start_mysqld_expecting_crash.inc
+
+--echo ### Waiting for the error message to occur
+--let $grep_pattern=authentication-policy is set to an invalid value
+--let $grep_file=$MYSQLTEST_VARDIR/log/mysqld.1.err
+--source include/wait_for_pattern_in_file.inc
+
+--echo ### Start again
+--let $restart_parameters=restart:
+--source include/start_mysqld.inc

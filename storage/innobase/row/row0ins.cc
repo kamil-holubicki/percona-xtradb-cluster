@@ -917,9 +917,15 @@ static void assert_nonvirtual_cascade_fields_are_populated(
           dict_table_get_nth_col_pos(foreign->referenced_table, parent_col_no);
       const auto parent_field_update =
           upd_get_field_by_field_no(parent->update, parent_field_pos, false);
-      if (!parent_field_update ||
-          dfield_datas_are_binary_equal(&parent_field_update->old_val,
-                                        &parent_field_update->new_val)) {
+      /* An upd_field_t is created only for columns whose value actually
+      changed, so the mere presence of one already means this parent field
+      was updated. Do not inspect old_val here: calc_row_difference() marks
+      the whole upd_field_t as invalid (UNIV_MEM_INVALID) and then fills in
+      only new_val, and old_val is populated much later, and only by
+      row_upd_index_replace_new_col_vals_index_pos(). Reading it at this
+      point yields an uninitialised value that decides whether the checks
+      below run at all. */
+      if (!parent_field_update) {
         continue;
       }
       ut_a(child_field_update);
@@ -3726,7 +3732,11 @@ static inline void row_ins_get_row_from_query_block(
   ut_ad(node->state == INS_NODE_INSERT_ENTRIES);
 
   while (node->index != nullptr) {
-    if (node->index->type != DICT_FTS) {
+    /* FTS and vector indexes have no B-tree at the InnoDB layer: FTS has
+    its own aux tables, and a vector index is written by vec_insert_row()
+    once the row is in. Without this skip, btr_cur_search_to_nth_level
+    asserts on index->page == FIL_NULL. */
+    if (node->index->type != DICT_FTS && !node->index->is_vector()) {
       err = row_ins_index_entry_step(node, thr);
 
       switch (err) {

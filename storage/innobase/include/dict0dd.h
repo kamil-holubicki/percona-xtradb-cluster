@@ -64,6 +64,7 @@ Data dictionary interface */
 #ifndef UNIV_HOTBACKUP
 class THD;
 class MDL_ticket;
+class Dirs_in_datadir;
 
 struct CHARSET_INFO;
 
@@ -114,6 +115,10 @@ enum dd_table_keys {
   DD_TABLE_DISCARD,
   /** Columns before first instant ADD COLUMN, used only for V1 */
   DD_TABLE_INSTANT_COLS,
+  /** Next percona_vec_aux_id label. Kept here, not only in the buffered
+  dynamic metadata, because dd_set_autoinc bumps DD_TABLE_VERSION to
+  invalidate that buffer - which would take this counter with it. */
+  DD_TABLE_VEC_NEXT_ID,
   /** Sentinel */
   DD_TABLE__LAST
 };
@@ -234,7 +239,8 @@ const char *const dd_space_state_values[DD_SPACE_STATE__LAST + 1] = {
 
 /** InnoDB private key strings for dd::Table. @see dd_table_keys */
 const char *const dd_table_key_strings[DD_TABLE__LAST] = {
-    "autoinc", "data_directory", "version", "discard", "instant_col"};
+    "autoinc", "data_directory", "version",
+    "discard", "instant_col",    "vec_next_id"};
 
 /** InnoDB private key strings for dd::Column, @see dd_column_keys */
 const char *const dd_column_key_strings[DD_COLUMN__LAST] = {
@@ -874,6 +880,11 @@ void dd_update_v_cols(dd::Table *dd_table, table_id_t id);
 void dd_write_tablespace(dd::Tablespace *dd_space, space_id_t space_id,
                          uint32_t fsp_flags, dd_space_states state);
 
+/** Re-add the hidden percona_vec_aux_id column to a new dd::Table that lost it
+@param[in,out]  new_table       New dd table
+@param[in]      old_table       Old dd table */
+void dd_add_vec_aux_id_column(dd::Table &new_table, const dd::Table &old_table);
+
 /** Add fts doc id column and index to new table
 when old table has hidden fts doc id without fulltext index
 @param[in,out]  new_table       New dd table
@@ -1256,9 +1267,11 @@ dberr_t dd_tablespace_rename(dd::Object_id dd_space_id, bool is_system_cs,
 /** Update the data directory flag in dd::Table key strings
 @param[in]      object_id       dd tablespace object id
 @param[in]      path            path where the ibd file is located currently
+@param[in]      dirs_in_datadir full paths for dirs directly under datadir
 @retval DB_SUCCESS on success. */
-dberr_t dd_update_table_and_partitions_after_dir_change(dd::Object_id object_id,
-                                                        std::string path);
+dberr_t dd_update_table_and_partitions_after_dir_change(
+    dd::Object_id object_id, std::string path,
+    const Dirs_in_datadir &dirs_in_datadir);
 
 /** Create metadata for specified tablespace, acquiring exclusive MDL first
 @param[in,out]  dd_client       data dictionary client
@@ -1401,17 +1414,27 @@ bool dd_create_fts_index_table(const dict_table_t *parent_table,
 bool dd_create_fts_common_table(const dict_table_t *parent_table,
                                 dict_table_t *table, bool is_config);
 
-/** Drop dd table & tablespace for fts aux table
+/** Create dd table for the auxiliary table of a vector (HNSW) index.
+Mirrors dd_create_fts_index_table; the schema is the fixed 5-column
+(id, vec, base_pk, level, neighbors) layout from vec0aux.h.
+@param[in]      parent_table    parent table that owns the vector index
+@param[in,out]  table           in-memory aux table (its dd_space_id is
+                                populated as a side effect)
+@return true on success, false on failure */
+bool dd_create_vec_aux_table(const dict_table_t *parent_table,
+                             dict_table_t *table);
+
+/** Drop dd table & tablespace for an auxiliary table - FTS or vector
 @param[in]      name            table name
 @param[in]      file_per_table  flag whether use file per table
 @return true on success, false on failure. */
-bool dd_drop_fts_table(const char *name, bool file_per_table);
+bool dd_drop_aux_table(const char *name, bool file_per_table);
 
-/** Rename dd table & tablespace files for fts aux table
+/** Rename dd table & tablespace files for an auxiliary table - FTS or vector
 @param[in]      table           dict table
 @param[in]      old_name        old innodb table name
 @return true on success, false on failure. */
-bool dd_rename_fts_table(const dict_table_t *table, const char *old_name);
+bool dd_rename_aux_table(const dict_table_t *table, const char *old_name);
 
 /** Open a table from its database and table name, this is currently used by
 foreign constraint parser to get the referenced table.

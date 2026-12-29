@@ -30,6 +30,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 Created 2020-11-01 by Sunny Bains. */
 
 #include <debug_sync.h>
+#include <mutex>
 #include "clone0api.h"
 #include "ddl0fts.h"
 #include "ddl0impl-builder.h"
@@ -39,12 +40,79 @@ Created 2020-11-01 by Sunny Bains. */
 #include "ddl0impl-merge.h"
 #include "ddl0impl-rtree.h"
 #include "lob0lob.h"
+#include "mach0data.h"
 #include "os0thread-create.h"
 #include "row0ext.h"
 #include "row0vers.h"
 #include "ut0stage.h"
+#include "vec0aux.h"
+#include "vec0hnsw.h"
 
 namespace ddl {
+
+#if defined(ENABLED_DEBUG_SYNC)
+/** Execute a sync point on the DDL context's THD, serialized against the other
+DDL threads sharing that THD.
+
+The tasks that run the builder state machine (Task::operator()) are pulled off
+a shared queue by whichever DDL thread is free, see
+Loader::Task_queue::mt_execute(). An ALTER that builds several indexes
+therefore runs setup_sort()/btree_build()/finalize() for different builders at
+the same time, on different threads, and the sort tasks of a single builder
+are parallel by design. All of those threads pass the *same* THD - the owning
+connection's, m_ctx.thd() - to DEBUG_SYNC.
+
+debug_sync() does no locking of its own: the facility assumes a sync point is
+only ever hit by the thread owning the THD. It tests action->activation_count
+and only then calls debug_sync_execute(), which asserts the very same thing
+before decrementing it, so a lone thread can never trip
+
+  sql/debug_sync.cc:1769: Assertion `action->activation_count' failed
+
+Two DDL threads can: both pass the test, then the first consumes the last
+activation and removes the action while the second is still on its way into
+debug_sync_execute() - a genuine data race on thd->debug_sync_control, not
+just a bad assertion.
+
+Take the context's mutex, so the first thread executes the action and the
+ones behind it find it already gone and return without touching the control
+block. The lock is per context, i.e. per DDL statement and hence per THD, and
+must stay that way: a DDL parked inside a sync point may only be released by
+a signal that arrives after another connection's DDL has reached the same
+sync point, so a lock shared between statements would deadlock them.
+
+Since upstream Bug#38987922 each parallel DDL worker has a THD of its own as
+current_thd (Runnable::setup_thd() in Loader::load()). debug_sync() expects the
+control block it changes to belong to current_thd, and
+debug_sync_remove_action() asserts it:
+
+  sql/debug_sync.cc: Assertion `current_thd == nullptr ||
+                     ds_control == current_thd->debug_sync_control' failed
+
+Upstream avoids that by running its online-DDL debug sync tests with
+innodb_ddl_threads=1. Here several threads must be able to meet in one sync
+point, so a worker thread executes the sync point with current_thd cleared,
+as all DDL worker threads did before that change, and restores its own THD
+right after. This happens under the mutex, so only one thread at a time acts
+on the context's THD.
+
+The mutex is only taken when debug sync is armed, mirroring the DEBUG_SYNC
+macro's own fast path, and the whole thing compiles away without DEBUG_SYNC. */
+#define DDL_DEBUG_SYNC(_ctx_, _sync_point_name_)                           \
+  do {                                                                     \
+    if (unlikely(opt_debug_sync_timeout)) {                                \
+      const std::lock_guard<std::mutex> guard{(_ctx_).m_debug_sync_mutex}; \
+      THD *const ddl_thread_thd = current_thd;                             \
+      if (ddl_thread_thd != (_ctx_).thd()) current_thd = nullptr;          \
+      DEBUG_SYNC((_ctx_).thd(), _sync_point_name_);                        \
+      current_thd = ddl_thread_thd;                                        \
+    }                                                                      \
+  } while (false)
+#else
+#define DDL_DEBUG_SYNC(_ctx_, _sync_point_name_) \
+  do {                                           \
+  } while (false)
+#endif /* defined(ENABLED_DEBUG_SYNC) */
 
 /** Context for copying cluster index row for the index to being created. */
 struct Copy_ctx {
@@ -625,6 +693,11 @@ Builder::~Builder() noexcept {
     ut::delete_(m_btr_load);
     m_btr_load = nullptr;
   }
+
+  /* Normally released by vec_build(); still set if the build errored out
+  before reaching VEC_BUILD. */
+  vec_build_free(m_vec);
+  m_vec = nullptr;
 }
 
 dberr_t Builder::check_state_of_online_build_log() noexcept {
@@ -656,11 +729,19 @@ dberr_t Builder::init(Cursor &cursor, size_t n_threads) noexcept {
 
   auto buffer_size = m_ctx.scan_buffer_size(n_threads);
   auto create_thread_ctx = [&](size_t id, dict_index_t *index) -> dberr_t {
-    auto key_buffer = ut::new_withkey<Key_sort_buffer>(
-        ut::make_psi_memory_key(mem_key_ddl), index, buffer_size.first);
+    /* A vector index is never sorted or merged - ADD goes straight to
+    VEC_BUILD - so it needs neither a key buffer nor the file buffers
+    below. Key_sort_buffer would be built over an index with no key
+    fields in any case. */
+    Key_sort_buffer *key_buffer = nullptr;
 
-    if (key_buffer == nullptr) {
-      return DB_OUT_OF_MEMORY;
+    if (!is_vector_index()) {
+      key_buffer = ut::new_withkey<Key_sort_buffer>(
+          ut::make_psi_memory_key(mem_key_ddl), index, buffer_size.first);
+
+      if (key_buffer == nullptr) {
+        return DB_OUT_OF_MEMORY;
+      }
     }
 
     auto thread_ctx = ut::new_withkey<Thread_ctx>(
@@ -672,6 +753,10 @@ dberr_t Builder::init(Cursor &cursor, size_t n_threads) noexcept {
     }
 
     m_thread_ctxs.push_back(thread_ctx);
+
+    if (is_vector_index()) {
+      return DB_SUCCESS;
+    }
 
     thread_ctx->m_aligned_buffer =
         ut::make_unique_aligned<byte[]>(ut::make_psi_memory_key(mem_key_ddl),
@@ -710,6 +795,37 @@ dberr_t Builder::init(Cursor &cursor, size_t n_threads) noexcept {
 
     return DB_SUCCESS;
   };
+
+  if (is_vector_index()) {
+    /* TODO: scaffolding. percona_vector.index_build_parallel greps
+    this to prove the build really got a parallel scan, because nothing
+    else reports it. Replace with a status variable or a counter in
+    Parallel_reader when there is one, and drop this.
+
+    It is the thread count the scan was GIVEN, which follows from
+    innodb_parallel_read_threads, the free thread pool and the tree's
+    shape. How many of them actually take a range is a race on the
+    reader's shared queue and is deliberately not reported. */
+    ut_d(ib::info() << "vec build scan threads: " << n_threads);
+
+    /* M and ef_construction live only in the index definition the ALTER
+    is producing, so the build resolves them from m_ctx.m_table. */
+    dberr_t vec_err = DB_SUCCESS;
+    m_vec = vec_build_start(m_index, m_ctx.m_table, &vec_err);
+
+    if (m_vec == nullptr) {
+      /* vec_build_start distinguishes the configured ceiling
+      (DB_VEC_MEMORY_LIMIT) from its own KEY not being where it should be
+      (DB_ERROR, logged) - report whichever it found rather than always
+      claiming the index ran out of memory. Either way the ALTER fails: a
+      partially built graph is never left behind, because the builder's
+      cleanup frees it and the aux table is dropped with the statement. */
+      ut_ad(vec_err != DB_SUCCESS);
+      set_error(vec_err);
+      set_next_state();
+      return get_error();
+    }
+  }
 
   if (is_fts_index()) {
     auto &fts = m_ctx.m_fts;
@@ -920,7 +1036,11 @@ dberr_t Builder::copy_columns(Copy_ctx &ctx, size_t &mv_rows_added,
     const auto col = ifield->col;
     const auto col_no = dict_col_get_no(col);
 
-    /* Process the Doc ID column. */
+    /* percona_vec_aux_id is copied like any other column. A rebuild that
+    introduces it (the table's first vector index) has already labelled the
+    row in ddl::Row::build; one that keeps it carries the existing labels
+    through untouched, which is what keeps base-to-aux linkage intact -
+    exactly like FTS_DOC_ID via Fetch_sequence. */
     if (likely(fts.m_doc_id == nullptr || !fts.m_doc_id->is_generated() ||
                col_no != m_index->table->fts->doc_col || col->is_virtual())) {
       dfield_t *src_field;
@@ -1232,6 +1352,7 @@ dberr_t Builder::key_buffer_sort(size_t thread_id) noexcept {
 }
 
 dberr_t Builder::handle_error(dberr_t err) noexcept {
+  ut_ad(err != DB_SUCCESS);
   set_error(err);
 
   if (m_btr_load != nullptr) {
@@ -1520,17 +1641,7 @@ dberr_t Builder::bulk_add_row(Cursor &cursor, Row &row, size_t thread_id,
         if (!cursor.eof()) {
           /* Copy the row data and release any latches held by the parallel
           scan thread. Required for the log_free_check() during mtr.commit(). */
-          err = cursor.copy_row(thread_id, row);
-
-          if (DBUG_EVALUATE_IF("builder_bulk_add_row_trigger_error_2", true,
-                               false)) {
-            err = DB_INVALID_NULL;
-          }
-
-          if (err != DB_SUCCESS) {
-            set_error(err);
-            return get_error();
-          }
+          cursor.copy_row(thread_id, row);
 
           err = latch_release();
 
@@ -1641,6 +1752,19 @@ dberr_t Builder::add_row(Cursor &cursor, Row &row, size_t thread_id,
   } else if (is_spatial_index()) {
     if (!cursor.eof()) {
       err = batch_add_row(row, thread_id);
+    }
+  } else if (is_vector_index()) {
+    /* The row goes into the in-memory graph and nowhere else: the build
+    persistor writes nothing, so this takes no latches and calls no row
+    API, which is what lets it run inside the scan's callback. The aux
+    table is written once, from a walk of the finished graph, in
+    VEC_BUILD. */
+    if (!cursor.eof()) {
+      err = vec_build_add_row(m_vec, m_ctx.m_new_table,
+                              m_ctx.m_old_table->first_index(), row.m_ptr);
+      if (err != DB_SUCCESS) {
+        err = handle_error(err);
+      }
     }
   } else {
     err = bulk_add_row(cursor, row, thread_id, std::move(latch_release));
@@ -1815,7 +1939,7 @@ dberr_t Builder::check_duplicates(Thread_ctxs &dupcheck) noexcept {
 dberr_t Builder::btree_build() noexcept {
   ut_a(!is_skip_file_sort());
 
-  DEBUG_SYNC(m_ctx.thd(), "ddl_btree_build_interrupt");
+  DDL_DEBUG_SYNC(m_ctx, "ddl_btree_build_interrupt");
   if (m_local_stage != nullptr) {
     m_local_stage->begin_phase_insert();
   }
@@ -1983,6 +2107,52 @@ void Builder::write_redo(const dict_index_t *index) noexcept {
   mtr.commit();
 }
 
+dberr_t Builder::vec_build() noexcept {
+  ut_ad(is_vector_index());
+  ut_ad(m_vec != nullptr);
+
+  ut_ad(m_ctx.m_need_observer);
+
+  auto thd = m_ctx.m_trx->mysql_thd;
+  MDL_ticket *mdl{};
+  auto aux = vec_aux_open_for_dml(m_ctx.m_new_table, m_index->id, thd, &mdl);
+
+  if (aux == nullptr) {
+    /* ~Builder() frees m_vec. */
+    set_error(DB_TABLE_NOT_FOUND);
+    set_next_state();
+    return get_error();
+  }
+
+  auto observer = m_ctx.flush_observer();
+
+  /* The aux rows ride the ALTER's own transaction, so a failure here
+  rolls them back with the rest of the statement. Their pages are
+  written without redo, under the statement's observer. */
+  auto err = vec_build_write_aux(m_vec, m_ctx.m_trx, aux, observer);
+
+  if (err == DB_SUCCESS) {
+    /* As finalize() does for a B-tree. A vector index has no B-tree of
+    its own: its build loads the clustered index of the aux table. */
+    observer->flush();
+    write_redo(aux->first_index());
+  }
+
+  vec_aux_close_for_dml(aux, thd, &mdl);
+
+  vec_build_free(m_vec);
+  m_vec = nullptr;
+
+  if (err != DB_SUCCESS) {
+    set_error(err);
+    set_next_state();
+    return get_error();
+  }
+
+  set_state(State::FINISH);
+  return DB_SUCCESS;
+}
+
 dberr_t Builder::fts_sort_and_build() noexcept {
   ut_a(is_fts_index());
 
@@ -2035,11 +2205,11 @@ dberr_t Builder::finalize(bool apply_log) noexcept {
     write_redo(m_index);
 
     if (apply_log) {
-      DEBUG_SYNC(m_ctx.thd(), "row_log_apply_before");
+      DDL_DEBUG_SYNC(m_ctx, "row_log_apply_before");
 
       err = row_log_apply(m_ctx.m_trx, m_index, m_ctx.m_table, m_local_stage);
 
-      DEBUG_SYNC(m_ctx.thd(), "row_log_apply_after");
+      DDL_DEBUG_SYNC(m_ctx, "row_log_apply_after");
     }
   }
 
@@ -2091,7 +2261,7 @@ dberr_t Builder::setup_sort() noexcept {
   ut_a(!is_skip_file_sort());
   ut_a(get_state() == State::SETUP_SORT);
 
-  DEBUG_SYNC(m_ctx.thd(), "ddl_merge_sort_interrupt");
+  DDL_DEBUG_SYNC(m_ctx, "ddl_merge_sort_interrupt");
 
   const auto err = create_merge_sort_tasks();
 
@@ -2160,7 +2330,9 @@ void Builder::set_next_state() noexcept {
       break;
 
     case State::ADD:
-      if (is_fts_index()) {
+      if (is_vector_index()) {
+        set_state(State::VEC_BUILD);
+      } else if (is_fts_index()) {
         set_state(State::FTS_SORT_AND_BUILD);
       } else if (!is_skip_file_sort()) {
         set_state(State::SETUP_SORT);
@@ -2183,6 +2355,10 @@ void Builder::set_next_state() noexcept {
       break;
 
     case State::FTS_SORT_AND_BUILD:
+      set_state(State::FINISH);
+      break;
+
+    case State::VEC_BUILD:
       set_state(State::FINISH);
       break;
 
@@ -2217,6 +2393,11 @@ dberr_t Loader::Task::operator()() noexcept {
     case Builder::State::FTS_SORT_AND_BUILD:
       ut_a(m_builder->is_fts_index());
       err = m_builder->fts_sort_and_build();
+      break;
+
+    case Builder::State::VEC_BUILD:
+      ut_ad(m_builder->is_vector_index());
+      err = m_builder->vec_build();
       break;
 
     case Builder::State::FINISH:
