@@ -37,6 +37,7 @@ HANDLER t1 CLOSE;
 
 --connection node_1
 --eval SET GLOBAL pxc_strict_mode = $pxc_strict_mode_saved1
+SET DEBUG_SYNC = reset;
 --connection node_2
 --eval SET GLOBAL pxc_strict_mode = $pxc_strict_mode_saved2
 SET DEBUG_SYNC = reset;

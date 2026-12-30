@@ -24,11 +24,12 @@ mysqlxplugin.tab	analyze	status	OK
 RUN EXPLAIN FORMAT=JSON UPDATE tab SET j1 = JSON_SET(j1, '$[0]', 'VISWA')
 EXPLAIN
 {
+  "query": "update `mysqlxplugin`.`tab` set `mysqlxplugin`.`tab`.`j1` = json_set(`mysqlxplugin`.`tab`.`j1`,'$[0]','VISWA')",
   "query_plan": {
     "operation": "<not executable by iterator executor>"
   },
   "query_type": "update",
-  "json_schema_version": "2.0"
+  "json_schema_version": "2.1"
 }
 0 rows affected
 RUN UPDATE tab SET j1 = JSON_SET(j1, '$[0]', 'Viswa')

@@ -184,7 +184,7 @@ insert into test.pfs_published_schema
 
 insert into test.pfs_published_schema
  values("MySQL 26.07.00", 260700,
-        "e07c48fceb5c0738080366a28fc0139ef21391d2414ee719a56fdd2f341aadb6");
+        "38069994cb80ff8a134e30ac81f4be33393b9b98ef6fd3338c067e86a6ca385b");
 
 create table test.pfs_check_table
   (id int NOT NULL AUTO_INCREMENT,

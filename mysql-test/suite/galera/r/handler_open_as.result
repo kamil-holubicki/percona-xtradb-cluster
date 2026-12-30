@@ -9,5 +9,6 @@ SET DEBUG_SYNC = 'now SIGNAL continue';
 ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
 HANDLER t1 CLOSE;
 SET GLOBAL pxc_strict_mode = DISABLED;
+SET DEBUG_SYNC = reset;
 SET GLOBAL pxc_strict_mode = DISABLED;
 SET DEBUG_SYNC = reset;
