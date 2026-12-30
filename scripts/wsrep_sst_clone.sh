@@ -337,10 +337,21 @@ setup_certificates_for_donor()
     server_ssl_key=$($MYSQL_ACLIENT -e "SELECT @@ssl_key")
     server_ssl_ca=$($MYSQL_ACLIENT -e "SELECT @@ssl_ca")
 
+    # Certificates may be configured while TLS is still not available on the
+    # server, e.g. when tls_version is empty or the TLS context failed to
+    # initialize. Requiring SSL in such a case would make the clone impossible,
+    # so check whether the main channel really has TLS enabled.
+    local server_tls_enabled
+    server_tls_enabled=$($MYSQL_ACLIENT -e "SELECT VALUE FROM performance_schema.tls_channel_status WHERE CHANNEL = 'mysql_main' AND PROPERTY = 'Enabled'" 2> /dev/null || :)
+
     # REQUIRE_SSL is used during clone user creation on Donor server
     REQUIRE_SSL=""
     if [ -n "$server_ssl_ca" ] && [ -n "$server_ssl_cert" ] && [ -n "$server_ssl_key" ] && [ "$server_ssl_ca" != "NULL" ]; then
-        REQUIRE_SSL="REQUIRE SSL"
+        if [ "$server_tls_enabled" == "No" ]; then
+            wsrep_log_info "TLS is not enabled on $role, clone will not require SSL"
+        else
+            REQUIRE_SSL="REQUIRE SSL"
+        fi
     fi
     wsrep_log_debug "Clone SSL Server settings on $role from runtime:  CERT=$server_ssl_cert, KEY=$server_ssl_key, CA=$server_ssl_ca"
 
@@ -666,16 +677,24 @@ EOF
 
         # Actual cloning process
         wsrep_log_info "JOINER CLONE ACTION: cloning"
-        LOCALOUTPUT=`$MYSQL_RCLIENT --connect-timeout=60 $CLIENT_SSL_OPTIONS < $CLONE_EXECUTE_SQL  2>&1 || RC=$?`
+        RC=0
+        LOCALOUTPUT=`$MYSQL_RCLIENT --connect-timeout=60 $CLIENT_SSL_OPTIONS < $CLONE_EXECUTE_SQL  2>&1` || RC=$?
         wsrep_log_info "JOINER CLONE ACTION: cloning done $RC"
         wsrep_log_debug "-> LOCALOUTPUT: $LOCALOUTPUT"
 
-        # We force the signal to be 0 because we KNOW that with clone when using the mysqld directly (not mysqld_safe) the daemon is shutdown at the end of the clone process.
-        # However an error is returned because server cannot be restarted
+        # With clone, when using the mysqld directly (not mysqld_safe), the daemon is shutdown at the end of the clone process.
+        # An error (3707, restart server failed) is returned because the server cannot be restarted.
         # This error does not indicate a cloning failure. It means that the recipient MySQL server instance must be started again manually after the data is cloned.
+        # Any other error means that the data was not cloned.
         if [ "$RC" -ne 0 ]; then
-            RC=0
-            wsrep_log_debug " JOINER CLONE ACTION abruptly terminated, but we can continue"
+            if echo "$LOCALOUTPUT" | grep -q "ERROR 3707"; then
+                RC=0
+                wsrep_log_debug " JOINER CLONE ACTION abruptly terminated, but we can continue"
+            else
+                wsrep_log_error "******************* FATAL ERROR ********************** "
+                wsrep_log_error "Clone command failed: $LOCALOUTPUT"
+                wsrep_log_error "****************************************************** "
+            fi
         fi
 
         # If still there we will manually shutdown
@@ -686,10 +705,8 @@ EOF
         then
             wsrep_log_error "Clone command returned code $RC"
             wsrep_log_debug "JOINER RETURN ERROR $MYSQL_RCLIENT"
-            cat $CLONE_EXECUTE_SQL >> /dev/stderr
-            # Attempt to shutdown recipient daemon
-            eval $MYSQL_RCLIENT -e "SHUTDOWN"
-            wsrep_log_info "Recipient shutdown: $?"
+            # The clone statement is not printed here, it contains credentials.
+            # The recipient daemon was already asked to shut down above.
             case $RC in
             *)  RC=255 # unknown error
                 ;;
