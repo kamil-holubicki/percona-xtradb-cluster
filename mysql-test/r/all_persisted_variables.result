@@ -25,8 +25,7 @@ performance_schema.global_variables WHERE variable_name NOT IN
 'rbr_exec_mode',
 'jemalloc_profiling',
 'pxc_maint_mode',
-'pxc_strict_mode',
-'wsrep_trx_fragment_size');
+'pxc_strict_mode');
 ************************************************************
 * 1. Check that there are no persisted variable settings.
 ************************************************************

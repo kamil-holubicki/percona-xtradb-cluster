@@ -6,8 +6,7 @@
 select @@wsrep_trx_fragment_size;
 
 #
-# try to set default value
---error ER_WRONG_VALUE_FOR_VAR
+# try to set default value (0 is accepted even if wsrep_on=off)
 set global wsrep_trx_fragment_size = default;
 select @@wsrep_trx_fragment_size;
 

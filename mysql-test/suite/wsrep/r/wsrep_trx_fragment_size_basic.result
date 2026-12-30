@@ -2,7 +2,6 @@ select @@wsrep_trx_fragment_size;
 @@wsrep_trx_fragment_size
 0
 set global wsrep_trx_fragment_size = default;
-ERROR 42000: Variable 'wsrep_trx_fragment_size' can't be set to the value of 'DEFAULT'
 select @@wsrep_trx_fragment_size;
 @@wsrep_trx_fragment_size
 0

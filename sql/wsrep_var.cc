@@ -734,13 +734,6 @@ bool wsrep_max_ws_size_update(sys_var *, THD *, enum_var_type) {
 }
 
 bool wsrep_trx_fragment_size_check(sys_var *, THD *thd, set_var *var) {
-  if (!WSREP(thd)) {
-    push_warning(thd, Sql_condition::SL_WARNING, ER_WRONG_VALUE_FOR_VAR,
-                 "Cannot set 'wsrep_trx_fragment_size' to a value other than "
-                 "0 because wsrep is switched off.");
-    return true;
-  }
-
   if (var->value == NULL) {
     return false;
   }
@@ -775,14 +768,17 @@ bool wsrep_trx_fragment_size_check(sys_var *, THD *thd, set_var *var) {
 bool wsrep_trx_fragment_size_update(sys_var *, THD *thd, enum_var_type) {
   WSREP_DEBUG("wsrep_trx_fragment_size_update: %llu",
               thd->variables.wsrep_trx_fragment_size);
-  if (thd->variables.wsrep_trx_fragment_size) {
+  /* Value 0 (also as DEFAULT) is accepted when wsrep is switched off. The
+  client state is not opened then, so it must not be touched: enable
+  streaming only when wsrep is on and disable it only when it is enabled. */
+  if (WSREP(thd) && thd->variables.wsrep_trx_fragment_size) {
     return thd->wsrep_cs().enable_streaming(
         wsrep_fragment_unit(thd->variables.wsrep_trx_fragment_unit),
         size_t(thd->variables.wsrep_trx_fragment_size));
-  } else {
+  } else if (wsrep_streaming_enabled(thd)) {
     thd->wsrep_cs().disable_streaming();
-    return false;
   }
+  return false;
 }
 
 bool wsrep_trx_fragment_unit_update(sys_var *, THD *thd, enum_var_type) {

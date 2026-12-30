@@ -60,7 +60,9 @@ let $total_global_vars=`SELECT COUNT(*)
    AND variable_name NOT LIKE '%pqc%'
    AND variable_name NOT LIKE '%tls_kex%'`;
 
-let $total_persistent_vars=501;
+# The number is higher than in Percona Server because of wsrep_* and pxc_*
+# variables.
+let $total_persistent_vars=540;
 
 --echo ***************************************************************
 --echo * 0. Verify that variables present in performance_schema.global
@@ -81,7 +83,6 @@ CREATE TABLE global_vars (id INT PRIMARY KEY AUTO_INCREMENT, var_name VARCHAR(64
 # ERROR 1231 (42000): Variable 'innodb_monitor_reset_all' can't be set to the value of 'NULL'
 
 # pxc_maint_mode pxc_strict_mode can be changed only if node is cluster-node
-# 'Variable 'wsrep_trx_fragment_size' can't be set to the value of '0''
 
 #
 # Bug#27534122 - RBR_EXEC_MODE DOES NOT SUPPORT GLOBAL SCOPE
@@ -95,8 +96,7 @@ performance_schema.global_variables WHERE variable_name NOT IN
 'rbr_exec_mode',
 'jemalloc_profiling',
 'pxc_maint_mode',
-'pxc_strict_mode',
-'wsrep_trx_fragment_size');
+'pxc_strict_mode');
 
 --let $count_vars= `SELECT COUNT(*) FROM global_vars;`
 --let $var_id=1
