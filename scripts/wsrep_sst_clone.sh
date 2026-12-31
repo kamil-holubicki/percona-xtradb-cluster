@@ -64,7 +64,8 @@
 # Config variables:
 # [sst]
 # wsrep-debug=true
-# joiner-timeout-wait-donor-message=60
+# joiner-timeout-wait-donor-message=100
+#   Aliases: joiner-timeout, sst-initial-timeout
 # joiner-timeout-clone-instance=90
 # donor-timeout-wait-joiner=200
 # sst-password-suffix=AAA..//2344
@@ -127,7 +128,8 @@ OS=$(uname)
 
 . $(dirname "$0")/wsrep_sst_common #_clone
 
-JOINER_TIMEOUT_WAIT_DONOR_MESSAGE=$(parse_cnf sst joiner-timeout-wait-donor-message "60")
+# Defined in wsrep_sst_common, shared with the other SST methods.
+JOINER_TIMEOUT_WAIT_DONOR_MESSAGE=${WSREP_SST_JOINER_TIMEOUT}
 JOINER_TIMEOUT_WAIT_CLONE_INSTANCE=$(parse_cnf sst joiner-timeout-clone-instance "90")
 DONOR_TIMEOUT_WAIT_JOINER_CLONE_INSTANCE=$(parse_cnf sst donor-timeout-wait-joiner "200")
 SST_PASSWORD_SUFFIX=$(parse_cnf sst sst-password-suffix "")
@@ -973,7 +975,7 @@ then
             wsrep_log_error "************ FATAL ERROR ************"
             wsrep_log_error "TIMEOUT Waiting for the DONOR MESSAGE"
             wsrep_log_error "Donor message was either incomplete or not sent"
-            wsrep_log_error "within ${JOINER_TIMEOUT_WAIT_DONOR_MESSAGE} seconds (defined by joiner-timeout-wait-donor-message variable)"
+            wsrep_log_error "within ${JOINER_TIMEOUT_WAIT_DONOR_MESSAGE} seconds (defined by joiner-timeout-wait-donor-message/joiner-timeout/sst-initial-timeout variable)"
             donor_message=`cat $WSREP_SST_OPT_DATA/XST_FILE.txt`
             wsrep_log_error "donor message received: $donor_message"
             wsrep_log_error "*************************************"

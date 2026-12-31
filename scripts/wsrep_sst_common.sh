@@ -1194,7 +1194,9 @@ get_keyring_manifest_and_config_types()
 
 # timeout for donor to connect to joiner (seconds)
 readonly WSREP_SST_DONOR_TIMEOUT=$(parse_cnf sst donor-timeout 10)
-# For backward compatiblitiy: joiner timeout waiting for donor connection
-readonly WSREP_SST_JOINER_TIMEOUT=$(parse_cnf sst joiner-timeout $(parse_cnf sst sst-initial-timeout 100) )
+# Joiner timeout waiting for the first contact from the donor (seconds).
+# joiner-timeout-wait-donor-message, joiner-timeout and sst-initial-timeout
+# are aliases. If more than one is set, they take precedence in this order.
+readonly WSREP_SST_JOINER_TIMEOUT=$(parse_cnf sst joiner-timeout-wait-donor-message $(parse_cnf sst joiner-timeout $(parse_cnf sst sst-initial-timeout 100) ) )
 # if the SST process stuck for this amount of time (no data transfered), it will be interrupted
 readonly WSREP_SST_IDLE_TIMEOUT=$(parse_cnf sst sst-idle-timeout 120)
