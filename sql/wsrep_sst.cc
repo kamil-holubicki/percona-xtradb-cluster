@@ -1537,11 +1537,10 @@ static void *sst_donor_thread(void *a) {
     thd.ptr->global_read_lock.unlock_global_read_lock(thd.ptr);
   }
 
-  // signal to donor that SST is over
-  wsrep::gtid gtid(
-      wsrep::id(ret_uuid.data, sizeof(ret_uuid.data)),
-      wsrep::seqno(err ? wsrep::seqno::undefined() : wsrep::seqno(ret_seqno)));
-  Wsrep_server_state::instance().sst_sent(gtid, -err);
+  // Finish the whole donor side cleanup before signaling that SST is over.
+  // Once it is signaled, the node may be selected as a donor again, and the
+  // next donation must not overlap with the cleanup of this one (the script
+  // may still be removing its objects and the SST user is shared).
   proc.wait();
 
   // The process has exited, so the logger thread should
@@ -1550,6 +1549,12 @@ static void *sst_donor_thread(void *a) {
 
   // The process has exited, so sst user is no longer needed
   wsrep_remove_sst_user(true);
+
+  // signal to donor that SST is over
+  wsrep::gtid gtid(
+      wsrep::id(ret_uuid.data, sizeof(ret_uuid.data)),
+      wsrep::seqno(err ? wsrep::seqno::undefined() : wsrep::seqno(ret_seqno)));
+  Wsrep_server_state::instance().sst_sent(gtid, -err);
 
 #ifdef HAVE_PSI_INTERFACE
   wsrep_pfs_delete_thread();
